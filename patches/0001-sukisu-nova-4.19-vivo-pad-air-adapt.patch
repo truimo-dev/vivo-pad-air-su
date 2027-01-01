@@ -1965,6 +1965,47 @@ index 00000000..c5a8456c
 +}
 +
 +#endif
+diff --git a/kernel/infra/seccomp_cache.c b/kernel/infra/seccomp_cache.c
+index a9d2b634..388db8a3 100644
+--- a/kernel/infra/seccomp_cache.c
++++ b/kernel/infra/seccomp_cache.c
+@@ -8,6 +8,16 @@
+ #include "klog.h" // IWYU pragma: keep
+ #include "infra/seccomp_cache.h"
+ 
++/*
++ * The seccomp action cache (struct action_cache inside struct
++ * seccomp_filter, with the SECCOMP_ARCH_*_NR bitmap sizing in the uapi
++ * header) appeared in v5.14. On older kernels the filter struct has no
++ * cache field — writing through this file's shadow struct would corrupt
++ * it — so the priming functions become no-ops there; the BPF prog simply
++ * runs and gives its own verdict per syscall.
++ */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
++
+ struct action_cache {
+     DECLARE_BITMAP(allow_native, SECCOMP_ARCH_NATIVE_NR);
+ #ifdef SECCOMP_ARCH_COMPAT
+@@ -63,3 +73,19 @@ void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr)
+     }
+ #endif
+ }
++
++#else /* < 5.14 */
++
++void ksu_seccomp_clear_cache(struct seccomp_filter *filter, int nr)
++{
++    (void)filter;
++    (void)nr;
++}
++
++void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr)
++{
++    (void)filter;
++    (void)nr;
++}
++
++#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0) */
 diff --git a/kernel/infra/su_mount_ns.c b/kernel/infra/su_mount_ns.c
 index 5f6551bc..65d43e57 100644
 --- a/kernel/infra/su_mount_ns.c
