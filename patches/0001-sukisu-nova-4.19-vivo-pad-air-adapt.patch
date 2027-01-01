@@ -55,7 +55,7 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..a033c3cd 100644
+index 5941f2dc..106e7640 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
 @@ -4,8 +4,12 @@
@@ -79,7 +79,7 @@ index 5941f2dc..a033c3cd 100644
  #include "preinit/preinit.h"
  #include "extension/extension.h"
  
-@@ -101,10 +106,56 @@ module_param(spoof_release, charp, 0);
+@@ -101,10 +106,59 @@ module_param(spoof_release, charp, 0);
  static char *spoof_version = NULL;
  module_param(spoof_version, charp, 0);
  
@@ -121,22 +121,25 @@ index 5941f2dc..a033c3cd 100644
 +    WRITE_ONCE(ksu_progress, ksu_trace_n);
 +    pr_info("ksu init: %d %s\n", ksu_trace_n, step);
 +    if (init_trace)
-+        msleep(600);
++        msleep(1500);
 +}
 +
  int __init kernelsu_init(void)
  {
      int ret;
  
++    ksu_trace_step("init-entry");
++
 +    /* First: give unprivileged shells a live progress channel.  kmsg is
 +     * root-only on this device and there is no pstore, so this is the only
 +     * hang locator that survives a loader-induced hard reset. */
 +    proc_create("ksu_progress", 0444, NULL, &ksu_prog_fops);
++    ksu_trace_step("proc-channel-up");
 +
      pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
      // If the kernel has the hardening patch, X86_FEATURE_INDIRECT_SAFE must be set
-@@ -149,7 +200,27 @@ int __init kernelsu_init(void)
+@@ -149,7 +203,27 @@ int __init kernelsu_init(void)
  
      pr_info("initializing symbol resolver\n");
      ksu_init_symbol_resolver();
@@ -164,7 +167,7 @@ index 5941f2dc..a033c3cd 100644
      ret = ksu_selinux_inode_init();
      if (ret) {
          put_cred(ksu_cred);
-@@ -161,51 +232,89 @@ int __init kernelsu_init(void)
+@@ -161,51 +235,89 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -254,7 +257,7 @@ index 5941f2dc..a033c3cd 100644
          if (!getenforce()) {
              pr_info("Permissive SELinux, enforcing\n");
              setenforce(true);
-@@ -225,16 +334,27 @@ int __init kernelsu_init(void)
+@@ -225,16 +337,27 @@ int __init kernelsu_init(void)
          ksu_file_wrapper_init();
      }
  
@@ -282,7 +285,7 @@ index 5941f2dc..a033c3cd 100644
      // Phase 1: Stop all hooks first to prevent new callbacks
      ksu_syscall_hook_manager_exit();
  
-@@ -249,7 +369,9 @@ void __exit kernelsu_exit(void)
+@@ -249,7 +372,9 @@ void __exit kernelsu_exit(void)
      synchronize_rcu();
  
      // Phase 2: Now safe to release data structures
@@ -292,7 +295,7 @@ index 5941f2dc..a033c3cd 100644
  
      ksu_throne_tracker_exit();
  
-@@ -278,9 +400,13 @@ module_exit(kernelsu_exit);
+@@ -278,9 +403,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
