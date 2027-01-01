@@ -1,0 +1,27 @@
+diff --git a/userspace/ksud/src/kpm.rs b/userspace/ksud/src/kpm.rs
+index f6f6c3dc..a2238a27 100644
+--- a/userspace/ksud/src/kpm.rs
++++ b/userspace/ksud/src/kpm.rs
+@@ -1043,12 +1043,16 @@ fn recorded_host_name() -> Option<String> {
+ 
+ /// Every module currently registered in /sys/module.
+ fn loaded_module_names() -> BTreeSet<String> {
+-    fs::read_dir("/sys/module").map_or_default(|entries| {
+-        entries
+-            .flatten()
+-            .filter_map(|entry| entry.file_name().into_string().ok())
+-            .collect()
+-    })
++    // Local build patch: Result::map_or_default needs rustc newer than the
++    // host's 1.92 stable; map().unwrap_or_default() is the same thing.
++    fs::read_dir("/sys/module")
++        .map(|entries| {
++            entries
++                .flatten()
++                .filter_map(|entry| entry.file_name().into_string().ok())
++                .collect()
++        })
++        .unwrap_or_default()
+ }
+ 
+ /// Whether a KPM host answers right now, whatever its module is called.

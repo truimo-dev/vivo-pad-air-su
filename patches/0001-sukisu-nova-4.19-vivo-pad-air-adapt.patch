@@ -1,0 +1,3349 @@
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index 3d4c6354..fda45265 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -27,6 +27,7 @@ kernelsu-objs += infra/event_queue.o
+ kernelsu-objs += infra/seccomp_cache.o
+ kernelsu-objs += infra/su_mount_ns.o
+ kernelsu-objs += infra/symbol_resolver.o
++kernelsu-objs += infra/kernel_syms.o
+ 
+ ifneq ($(CONFIG_KSU_DISABLE_MANAGER),y)
+ kernelsu-objs += manager/apk_sign.o
+@@ -173,7 +174,15 @@ $(warning -- KernelSU: $(KSU_UAPI_INC) not found, preinit disabled)
+ ccflags-y += -DKSU_NO_PREINIT
+ endif
+ 
++ifeq ($(KBUILD_EXTMOD),)
+ obj-$(CONFIG_KSU) += kernelsu.o
++else
++# External build: the target kernel's .config has no KSU symbols, so
++# obj-$(CONFIG_KSU) never fires. Force the module on; the per-feature
++# CONFIG_KPM/KSU_* flags come from the target .config (undefined => off)
++# or from the make command line.
++obj-m := kernelsu.o
++endif
+ 
+ MDIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
+ 
+@@ -201,8 +210,8 @@ git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=
+ $(shell cd $(KSU_SRC) 2>/dev/null && [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow 2>/dev/null)
+ 
+ RELEASE_API_BASE := https://git.nya.shirkneko.top:20003/api/v1/repos/$(REPO_OWNER)/$(REPO_NAME)
+-KSU_RELEASE_VER  := $(shell $(CURL_BIN) -s "$(RELEASE_API_BASE)/releases/latest" 2>/dev/null | grep -o '"tag_name":"[^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//')
+-RELEASE_COMMITS  := $(shell $(CURL_BIN) -s -D - -o /dev/null "$(RELEASE_API_BASE)/commits?sha=$(REPO_BRANCH)&limit=1" 2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p')
++KSU_RELEASE_VER  := $(shell $(CURL_BIN) -s --connect-timeout 10 --max-time 20 "$(RELEASE_API_BASE)/releases/latest" 2>/dev/null | grep -o '"tag_name":"[^"]*"' | head -1 | cut -d'"' -f4 | sed 's/^v//')
++RELEASE_COMMITS  := $(shell $(CURL_BIN) -s --connect-timeout 10 --max-time 20 -D - -o /dev/null "$(RELEASE_API_BASE)/commits?sha=$(REPO_BRANCH)&limit=1" 2>/dev/null | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p')
+ LOCAL_COUNT     := $(if $(RELEASE_COMMITS),$(RELEASE_COMMITS),$(git_commit_count))
+ KSU_VERSION     := $(if $(LOCAL_COUNT),$(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) + $(VERSION_OFFSET)),$(VERSION_BASE))
+ VERSION_TAG     := $(or $(KSU_RELEASE_VER),$(git_latest_tag),3.0.0)
+diff --git a/kernel/Kconfig b/kernel/Kconfig
+index 61253b8a..415a29c5 100644
+--- a/kernel/Kconfig
++++ b/kernel/Kconfig
+@@ -2,11 +2,10 @@ menu "KernelSU"
+ 
+ config KSU
+ 	tristate "KernelSU function support"
+-	depends on KPROBES && EXT4_FS
++	depends on EXT4_FS
+ 	default y
+ 	help
+ 	  Enable kernel-level root privileges on Android System.
+-	  Requires CONFIG_KPROBES for kernel hooking support.
+ 	  Requires CONFIG_EXT4_FS for `ext4_unregister_sysfs`.
+ 	  To compile as a module, choose M here: the
+ 	  module will be called kernelsu.
+diff --git a/kernel/core/init.c b/kernel/core/init.c
+index 5941f2dc..7855fd2a 100644
+--- a/kernel/core/init.c
++++ b/kernel/core/init.c
+@@ -4,6 +4,7 @@
+ #include <linux/module.h>
+ #include <linux/rcupdate.h>
+ #include <linux/sched.h>
++#include <linux/version.h>
+ #include <linux/workqueue.h>
+ #include <linux/moduleparam.h>
+ 
+@@ -31,6 +32,7 @@
+ #include "feature/shell_su_adb_only.h"
+ #include "feature/module_blacklist.h"
+ #include "infra/symbol_resolver.h"
++#include "infra/kernel_syms.h"
+ #include "preinit/preinit.h"
+ #include "extension/extension.h"
+ 
+@@ -149,6 +151,13 @@ int __init kernelsu_init(void)
+ 
+     pr_info("initializing symbol resolver\n");
+     ksu_init_symbol_resolver();
++    ret = ksu_kernel_syms_init();
++    if (ret) {
++        pr_err("kernel symbol registry init failed: %d\n", ret);
++        put_cred(ksu_cred);
++        ksu_cred = NULL;
++        return ret;
++    }
+ 
+     ret = ksu_selinux_inode_init();
+     if (ret) {
+@@ -278,9 +287,13 @@ module_exit(kernelsu_exit);
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("weishu");
+ MODULE_DESCRIPTION("Android KernelSU");
++// MODULE_IMPORT_NS does not exist at all before 5.2; guard the whole block out
++// so pre-5.2 kernels (e.g. 4.19) still compile.
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0)
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+ MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
+ MODULE_IMPORT_NS("ANDROID_GKI_VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
+ #else
+ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+ #endif
++#endif
+diff --git a/kernel/extension/kpm/compact.c b/kernel/extension/kpm/compact.c
+index 0fe53770..31bde0e7 100644
+--- a/kernel/extension/kpm/compact.c
++++ b/kernel/extension/kpm/compact.c
+@@ -71,7 +71,10 @@ struct CompactAddressSymbol {
+ unsigned long sukisu_compact_find_symbol(const char *name);
+ 
+ static struct CompactAddressSymbol address_symbol[] = {
+-    { "kallsyms_lookup_name", &kallsyms_lookup_name },
++    /* The target kernel does not export kallsyms_lookup_name, so its
++     * address cannot be linked here; the NULL makes the lookup below
++     * fall through to the module's resolver (kln param). */
++    { "kallsyms_lookup_name", NULL },
+     { "compact_find_symbol", &sukisu_compact_find_symbol },
+     { "is_run_in_sukisu_ultra", (void *)1 },
+     { "is_su_allow_uid", &sukisu_is_su_allow_uid },
+@@ -92,7 +95,7 @@ unsigned long sukisu_compact_find_symbol(const char *name)
+          i++) {
+         struct CompactAddressSymbol *symbol = &address_symbol[i];
+ 
+-        if (strcmp(name, symbol->symbol_name) == 0)
++        if (symbol->addr && strcmp(name, symbol->symbol_name) == 0)
+             return (unsigned long)symbol->addr;
+     }
+ 
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index 9d4dd6ff..fce6b375 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -21,6 +21,8 @@
+ #include <linux/mutex.h>
+ #include <linux/security.h>
+ #include <linux/xattr.h>
++#include <linux/sched/signal.h>
++#include <linux/spinlock.h>
+ // security/selinux/include/security.h
+ #include <security.h>
+ #include <ss/context.h>
+@@ -90,6 +92,7 @@ static int (*security_validate_transition_fn)(u32 oldsid, u32 newsid, u32 tasksi
+ #else
+ static int (*security_validate_transition_fn)(struct selinux_state *state, u32 oldsid, u32 newsid, u32 tasksid,
+                                               u16 tclass) = NULL;
++static int (*security_bounded_transition_fn)(struct selinux_state *state, u32 old_sid, u32 new_sid) = NULL;
+ #endif
+ 
+ static write_op_fn *context_write, *access_write;
+@@ -99,8 +102,10 @@ static write_op_fn orig_context_write, orig_access_write;
+ #define ksu_security_bounded_transition_compat(...) security_bounded_transition(__VA_ARGS__)
+ #define ksu_security_validate_transition_compat(...) security_validate_transition_fn(__VA_ARGS__)
+ #else
+-#define ksu_security_bounded_transition_compat(...) security_bounded_transition(&selinux_state, __VA_ARGS__)
+-#define ksu_security_validate_transition_compat(...) security_validate_transition_fn(&selinux_state, __VA_ARGS__)
++// 4.19 target: security_bounded_transition is unexported and selinux_state
++// itself is only reachable through the registry pointer.
++#define ksu_security_bounded_transition_compat(...) security_bounded_transition_fn(ksu_selinux_state_ptr, __VA_ARGS__)
++#define ksu_security_validate_transition_compat(...) security_validate_transition_fn(ksu_selinux_state_ptr, __VA_ARGS__)
+ #endif
+ 
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+@@ -109,6 +114,383 @@ static write_op_fn orig_context_write, orig_access_write;
+ #define ksu_task_security_struct cred_security_struct
+ #endif
+ 
++// symtab_search is introduced on 5.9.0; on 4.19 route through the registry
++// (hashtab_search is unexported on the target). Same shape as sepolicy.c.
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++#define symtab_search(s, name) ksu_hashtab_search((s)->table, name)
++#endif
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 19, 0)
++/*
++ * 4.19 target: several ss helpers the upstream file calls are either
++ * unexported (mls_*, cond_compute_av, services_compute_xperms_drivers,
++ * ebitmap_get_bit, avtab_search_node*) or name-stripped from kallsyms
++ * (sidtab_*, policydb_context_isvalid, current_is_single_threaded).
++ * Route the first kind through the kernel_syms registry and vendor the
++ * second kind below. The vendored sidtab code matches this kernel's
++ * sidtab design (union-root tree + context_to_sid hashtable backport).
++ */
++#define ebitmap_get_bit ksu_ebitmap_get_bit
++#define avtab_search_node ksu_avtab_search_node
++#define avtab_search_node_next ksu_avtab_search_node_next
++#define mls_context_to_sid ksu_mls_context_to_sid
++#define mls_compute_context_len ksu_mls_compute_context_len
++#define mls_sid_to_context ksu_mls_sid_to_context
++#define mls_context_isvalid ksu_mls_context_isvalid
++#define cond_compute_av ksu_cond_compute_av
++#define services_compute_xperms_drivers ksu_services_compute_xperms_drivers
++#define policydb_context_isvalid ksu_policydb_context_isvalid
++#define sidtab_search ksu_sidtab_search
++#define sidtab_destroy ksu_sidtab_destroy
++#define current_is_single_threaded ksu_current_is_single_threaded
++
++#define ksu_index_to_sid(index) (index + SECINITSID_NUM + 1)
++#define ksu_sid_to_index(sid) (sid - (SECINITSID_NUM + 1))
++
++/* vendored from security/selinux/ss/sidtab.c (name-stripped on target) */
++static u32 ksu_sidtab_context_to_sid_lookup(struct sidtab *s, struct context *context)
++{
++    struct sidtab_entry_leaf *entry;
++    u32 sid = 0;
++
++    rcu_read_lock();
++    hash_for_each_possible_rcu(s->context_to_sid, entry, list, context->hash) {
++        if (context_cmp(&entry->context, context)) {
++            sid = entry->sid;
++            break;
++        }
++    }
++    rcu_read_unlock();
++    return sid;
++}
++
++static u32 ksu_sidtab_level_from_count(u32 count)
++{
++    u32 capacity = SIDTAB_LEAF_ENTRIES;
++    u32 level = 0;
++
++    while (count > capacity) {
++        capacity <<= SIDTAB_INNER_SHIFT;
++        ++level;
++    }
++    return level;
++}
++
++static int ksu_sidtab_alloc_roots(struct sidtab *s, u32 level)
++{
++    u32 l;
++
++    if (!s->roots[0].ptr_leaf) {
++        s->roots[0].ptr_leaf = kzalloc(SIDTAB_NODE_ALLOC_SIZE, GFP_ATOMIC);
++        if (!s->roots[0].ptr_leaf)
++            return -ENOMEM;
++    }
++    for (l = 1; l <= level; ++l)
++        if (!s->roots[l].ptr_inner) {
++            s->roots[l].ptr_inner = kzalloc(SIDTAB_NODE_ALLOC_SIZE, GFP_ATOMIC);
++            if (!s->roots[l].ptr_inner)
++                return -ENOMEM;
++            s->roots[l].ptr_inner->entries[0] = s->roots[l - 1];
++        }
++    return 0;
++}
++
++static struct sidtab_entry_leaf *ksu_sidtab_do_lookup(struct sidtab *s, u32 index, int alloc)
++{
++    union sidtab_entry_inner *entry;
++    u32 level, capacity_shift, leaf_index = index / SIDTAB_LEAF_ENTRIES;
++
++    /* find the level of the subtree we need */
++    level = ksu_sidtab_level_from_count(index + 1);
++    capacity_shift = level * SIDTAB_INNER_SHIFT;
++
++    /* allocate roots if needed */
++    if (alloc && ksu_sidtab_alloc_roots(s, level) != 0)
++        return NULL;
++
++    /* lookup inside the subtree */
++    entry = &s->roots[level];
++    while (level != 0) {
++        capacity_shift -= SIDTAB_INNER_SHIFT;
++        --level;
++
++        entry = &entry->ptr_inner->entries[leaf_index >> capacity_shift];
++        leaf_index &= ((u32)1 << capacity_shift) - 1;
++
++        if (!entry->ptr_inner) {
++            if (alloc)
++                entry->ptr_inner = kzalloc(SIDTAB_NODE_ALLOC_SIZE, GFP_ATOMIC);
++            if (!entry->ptr_inner)
++                return NULL;
++        }
++    }
++    if (!entry->ptr_leaf) {
++        if (alloc)
++            entry->ptr_leaf = kzalloc(SIDTAB_NODE_ALLOC_SIZE, GFP_ATOMIC);
++        if (!entry->ptr_leaf)
++            return NULL;
++    }
++    return &entry->ptr_leaf->entries[index % SIDTAB_LEAF_ENTRIES];
++}
++
++static struct context *ksu_sidtab_lookup(struct sidtab *s, u32 index)
++{
++    /* read entries only after reading count */
++    u32 count = smp_load_acquire(&s->count);
++
++    if (index >= count)
++        return NULL;
++
++    return &ksu_sidtab_do_lookup(s, index, 0)->context;
++}
++
++static struct context *ksu_sidtab_lookup_initial(struct sidtab *s, u32 sid)
++{
++    return s->isids[sid - 1].set ? &s->isids[sid - 1].leaf.context : NULL;
++}
++
++static struct context *ksu_sidtab_search_core(struct sidtab *s, u32 sid, int force)
++{
++    struct context *context;
++
++    if (sid != 0) {
++        if (sid > SECINITSID_NUM)
++            context = ksu_sidtab_lookup(s, ksu_sid_to_index(sid));
++        else
++            context = ksu_sidtab_lookup_initial(s, sid);
++        if (context && (!context->len || force))
++            return context;
++    }
++
++    return ksu_sidtab_lookup_initial(s, SECINITSID_UNLABELED);
++}
++
++static struct context *ksu_sidtab_search(struct sidtab *s, u32 sid)
++{
++    return ksu_sidtab_search_core(s, sid, 0);
++}
++
++static int ksu_sidtab_context_to_sid(struct policydb *pol, struct sidtab *s, struct context *context, u32 *sid)
++{
++    unsigned long flags;
++    u32 count;
++    struct sidtab_convert_params *convert;
++    struct sidtab_entry_leaf *dst, *dst_convert;
++    int rc;
++
++    /* the hashtable bucket is selected by context->hash; compute it like
++     * the kernel's context_struct_to_sid() does before inserting */
++    if (!context->hash) {
++        rc = ksu_context_add_hash(pol, context);
++        if (rc)
++            return rc;
++    }
++
++    *sid = ksu_sidtab_context_to_sid_lookup(s, context);
++    if (*sid)
++        return 0;
++
++    /* lock-free search failed: lock, re-search, and insert if not found */
++    spin_lock_irqsave(&s->lock, flags);
++
++    rc = 0;
++    *sid = ksu_sidtab_context_to_sid_lookup(s, context);
++    if (*sid)
++        goto out_unlock;
++
++    /* read entries only after reading count */
++    count = smp_load_acquire(&s->count);
++    convert = s->convert;
++
++    /* bail out if we already reached max entries */
++    rc = -EOVERFLOW;
++    if (count >= SIDTAB_MAX)
++        goto out_unlock;
++
++    /* insert context into new entry */
++    rc = -ENOMEM;
++    dst = ksu_sidtab_do_lookup(s, count, 1);
++    if (!dst)
++        goto out_unlock;
++
++    dst->sid = ksu_index_to_sid(count);
++
++    rc = context_cpy(&dst->context, context);
++    if (rc)
++        goto out_unlock;
++
++    /* the module never runs a sidtab conversion; kept for fidelity with
++     * the kernel's implementation (s->convert is always NULL here) */
++    if (convert) {
++        rc = -ENOMEM;
++        dst_convert = ksu_sidtab_do_lookup(convert->target, count, 1);
++        if (!dst_convert) {
++            context_destroy(&dst->context);
++            goto out_unlock;
++        }
++
++        rc = convert->func(context, &dst_convert->context, convert->args);
++        if (rc) {
++            context_destroy(&dst->context);
++            goto out_unlock;
++        }
++        dst_convert->sid = ksu_index_to_sid(count);
++        convert->target->count = count + 1;
++
++        hash_add_rcu(convert->target->context_to_sid, &dst_convert->list, dst_convert->context.hash);
++    }
++
++    if (context->len)
++        pr_info("SELinux:  Context %s is not valid (left unmapped).\n", context->str);
++
++    *sid = ksu_index_to_sid(count);
++
++    /* write entries before updating count */
++    smp_store_release(&s->count, count + 1);
++    hash_add_rcu(s->context_to_sid, &dst->list, dst->context.hash);
++
++    rc = 0;
++out_unlock:
++    spin_unlock_irqrestore(&s->lock, flags);
++    return rc;
++}
++
++static void ksu_sidtab_destroy_tree(union sidtab_entry_inner entry, u32 level)
++{
++    u32 i;
++
++    if (level != 0) {
++        struct sidtab_node_inner *node = entry.ptr_inner;
++
++        if (!node)
++            return;
++
++        for (i = 0; i < SIDTAB_INNER_ENTRIES; i++)
++            ksu_sidtab_destroy_tree(node->entries[i], level - 1);
++        kfree(node);
++    } else {
++        struct sidtab_node_leaf *node = entry.ptr_leaf;
++
++        if (!node)
++            return;
++
++        for (i = 0; i < SIDTAB_LEAF_ENTRIES; i++)
++            context_destroy(&node->entries[i].context);
++        kfree(node);
++    }
++}
++
++static void ksu_sidtab_destroy(struct sidtab *s)
++{
++    u32 i, level;
++
++    for (i = 0; i < SECINITSID_NUM; i++)
++        if (s->isids[i].set)
++            context_destroy(&s->isids[i].leaf.context);
++
++    level = SIDTAB_MAX_LEVEL;
++    while (level && !s->roots[level].ptr_inner)
++        --level;
++
++    ksu_sidtab_destroy_tree(s->roots[level], level);
++    /* the context_to_sid hashtable's objects are all shared with the
++     * isids array and context tree, so they don't need cleanup here */
++}
++
++/* vendored from security/selinux/ss/policydb.c (name-stripped on target) */
++static int ksu_policydb_context_isvalid(struct policydb *p, struct context *c)
++{
++    struct role_datum *role;
++    struct user_datum *usrdatum;
++
++    if (!c->role || c->role > p->p_roles.nprim)
++        return 0;
++
++    if (!c->user || c->user > p->p_users.nprim)
++        return 0;
++
++    if (!c->type || c->type > p->p_types.nprim)
++        return 0;
++
++    if (c->role != OBJECT_R_VAL) {
++        /*
++         * Role must be authorized for the type.
++         */
++        role = p->role_val_to_struct[c->role - 1];
++        if (!role || !ksu_ebitmap_get_bit(&role->types, c->type - 1))
++            /* role may not be associated with type */
++            return 0;
++
++        /*
++         * User must be authorized for the role.
++         */
++        usrdatum = p->user_val_to_struct[c->user - 1];
++        if (!usrdatum)
++            return 0;
++
++        if (!ksu_ebitmap_get_bit(&usrdatum->roles, c->role - 1))
++            /* user may not be associated with role */
++            return 0;
++    }
++
++    if (!ksu_mls_context_isvalid(p, c))
++        return 0;
++
++    return 1;
++}
++
++/* vendored from lib/is_single_threaded.c (name-stripped on target) */
++static bool ksu_current_is_single_threaded(void)
++{
++    struct task_struct *task = current;
++    struct mm_struct *mm = task->mm;
++    struct task_struct *p, *t;
++    bool ret;
++
++    if (atomic_read(&task->signal->live) != 1)
++        return false;
++
++    if (atomic_read(&mm->mm_users) == 1)
++        return true;
++
++    ret = false;
++    rcu_read_lock();
++    for_each_process(p) {
++        if (unlikely(p->flags & PF_KTHREAD))
++            continue;
++        if (unlikely(p == task->group_leader))
++            continue;
++
++        for_each_thread(p, t) {
++            if (unlikely(t->mm == mm))
++                goto found;
++            if (likely(t->mm))
++                break;
++            /*
++             * t->mm == NULL. Make sure next_thread/next_task
++             * will see other CLONE_VM tasks which might be
++             * forked before exiting.
++             */
++            smp_rmb();
++        }
++    }
++    ret = true;
++found:
++    rcu_read_unlock();
++
++    return ret;
++}
++#endif
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++/* 4.19: status_page/status_lock live in struct selinux_ss, not selinux_state */
++#define ksu_status_lock ksu_selinux_ss_ptr->status_lock
++#define ksu_status_page ksu_selinux_ss_ptr->status_page
++#else
++#define ksu_status_lock selinux_state.status_lock
++#define ksu_status_page selinux_state.status_page
++#endif
++
+ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
+ {
+     // apply to all app uids
+@@ -453,20 +835,26 @@ static int selinux_hide_init_setxattr()
+     return 0;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+ static DEFINE_STATIC_KEY_FALSE(fake_status_initialize_key);
++#else
++// 4.19 target does not export static_key_enable()/static_key_disable() to
++// modules; a plain flag carries the same try-lazy-init-once semantics.
++static bool fake_status_initialize_key;
++#endif
+ static struct page *fake_status = NULL;
+ 
+ static void initialize_fake_status()
+ {
+-    mutex_lock(&selinux_state.status_lock);
++    mutex_lock(&ksu_status_lock);
+     if (fake_status)
+         goto out;
+-    if (!selinux_state.status_page) {
++    if (!ksu_status_page) {
+         pr_warn("initialize_fake_status: status_page not exist\n");
+         goto out;
+     }
+ 
+-    struct selinux_kernel_status *status = page_address(selinux_state.status_page);
++    struct selinux_kernel_status *status = page_address(ksu_status_page);
+     if (!status->enforcing && !ksu_late_loaded) {
+         pr_warn("initialize_fake_status: skip not enforcing\n");
+         goto out;
+@@ -502,7 +890,7 @@ static void initialize_fake_status()
+             new_status->policyload, new_status->enforcing);
+ 
+ out:
+-    mutex_unlock(&selinux_state.status_lock);
++    mutex_unlock(&ksu_status_lock);
+ }
+ 
+ typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
+@@ -518,7 +906,11 @@ static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
+     }
+ 
+     int ret = orig_sel_open_handle_status(inode, filp);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     if (static_branch_unlikely(&fake_status_initialize_key) && !ret && !fake_status) {
++#else
++    if (fake_status_initialize_key && !ret && !fake_status) {
++#endif
+         initialize_fake_status();
+     }
+     return ret;
+@@ -567,6 +959,14 @@ static int ksu_selinux_hide_enable()
+     if (!security_validate_transition_fn) {
+         pr_warn("security_validate_transition not found!\n");
+     }
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
++    // my_setprocattr calls this unguarded, so a missing symbol is fatal
++    security_bounded_transition_fn = find_kernel_symbol_exact("security_bounded_transition");
++    if (!security_bounded_transition_fn) {
++        pr_err("selinux_hide: no security_bounded_transition found!\n");
++        return -ENOSYS;
++    }
++#endif
+ 
+     context_write = &selinux_write_op[SEL_CONTEXT];
+     pr_info("selinux_hide: context_write: 0x%lx [%pSb]\n", (unsigned long)*context_write, *context_write);
+@@ -687,7 +1087,11 @@ void ksu_selinux_hide_handle_second_stage()
+     initialize_fake_status();
+     // https://github.com/torvalds/linux/blame/e8c2f9fdadee7cbc75134dc463c1e0d856d6e5c7/security/selinux/selinuxfs.c#L2014
+     if (fake_status) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+         static_key_disable(&fake_status_initialize_key.key);
++#else
++        fake_status_initialize_key = false;
++#endif
+     } else {
+         pr_warn("selinux_hide: fake status need late initialization\n");
+     }
+@@ -695,7 +1099,11 @@ void ksu_selinux_hide_handle_second_stage()
+ 
+ void ksu_selinux_hide_handle_post_fs_data()
+ {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     static_key_disable(&fake_status_initialize_key.key);
++#else
++    fake_status_initialize_key = false;
++#endif
+     if (!fake_status) {
+         pr_err("selinux_hide: fake status is not initialized after post-fs-data!\n");
+     }
+@@ -731,7 +1139,11 @@ void __init ksu_selinux_hide_init()
+     if (ksu_late_loaded) {
+         initialize_fake_status();
+     } else {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+         static_key_enable(&fake_status_initialize_key.key);
++#else
++        fake_status_initialize_key = true;
++#endif
+     }
+     hook_selinux_status_open();
+ }
+@@ -745,11 +1157,11 @@ void __exit ksu_selinux_hide_exit()
+     }
+     mutex_unlock(&selinux_hide_mutex);
+     ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+-    mutex_lock(&selinux_state.status_lock);
++    mutex_lock(&ksu_status_lock);
+     if (fake_status)
+         __free_page(fake_status);
+     fake_status = NULL;
+-    mutex_unlock(&selinux_state.status_lock);
++    mutex_unlock(&ksu_status_lock);
+ }
+ 
+ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -897,6 +1309,9 @@ static int security_context_to_sid_with_policy(struct selinux_policy *policy, co
+                                                u32 *sid, u32 def_sid, gfp_t gfp_flags, u32 *orig_sid_p, int *orig_rc_p)
+ {
+     struct selinux_policy *orig_policy;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    struct selinux_policy live_policy;
++#endif
+     struct policydb *policydb, *orig_policydb;
+     struct sidtab *sidtab, *orig_sidtab;
+     char *scontext2;
+@@ -923,9 +1338,20 @@ retry:
+     rcu_read_lock();
+     policydb = &policy->policydb;
+     sidtab = policy->sidtab;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     orig_policy = rcu_dereference(selinux_state.policy);
+     orig_policydb = &orig_policy->policydb;
+     orig_sidtab = orig_policy->sidtab;
++#else
++    // 4.19: the live policy lives in struct selinux_ss; snapshot it like
++    // rules.c does (policy is never reloaded on this device after boot)
++    orig_policy = &live_policy;
++    live_policy.policydb = ksu_selinux_ss_ptr->policydb;
++    live_policy.sidtab = ksu_selinux_ss_ptr->sidtab;
++    live_policy.latest_granting = ksu_selinux_ss_ptr->latest_granting;
++    orig_policydb = &live_policy.policydb;
++    orig_sidtab = live_policy.sidtab;
++#endif
+ 
+     // parse both policies together
+     orig_rc = -EINVAL;
+@@ -935,7 +1361,11 @@ retry:
+         goto out_unlock;
+ 
+     // update backup sidtab first
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 19, 0)
++    rc = ksu_sidtab_context_to_sid(policydb, sidtab, &context, sid);
++#else
+     rc = sidtab_context_to_sid(sidtab, &context, sid);
++#endif
+     context_destroy(&context);
+     if (rc) {
+         if (!orig_rc)
+@@ -950,7 +1380,11 @@ retry:
+ 
+     // only sync valid contexts
+     // sync to live sidtab
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 19, 0)
++    orig_rc = ksu_sidtab_context_to_sid(orig_policydb, orig_sidtab, &orig_context, &orig_sid);
++#else
+     orig_rc = sidtab_context_to_sid(orig_sidtab, &orig_context, &orig_sid);
++#endif
+     context_destroy(&orig_context);
+     if (!orig_rc && orig_sid_p)
+         *orig_sid_p = orig_sid;
+@@ -1058,6 +1492,9 @@ out:
+ // parse once like security_context_to_sid(), -EAGAIN if the type mark is stale
+ static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid)
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    struct selinux_policy live_policy;
++#endif
+     struct selinux_policy *policy;
+     struct context context;
+     char *scontext2;
+@@ -1076,16 +1513,31 @@ static int security_context_to_sid_live(const char *scontext, u32 scontext_len,
+     *sid = SECSID_NULL;
+ retry:
+     rcu_read_lock();
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     policy = rcu_dereference(selinux_state.policy);
++#else
++    // 4.19: the live policy lives in struct selinux_ss; snapshot it like
++    // rules.c does (policy is never reloaded on this device after boot)
++    live_policy.policydb = ksu_selinux_ss_ptr->policydb;
++    live_policy.sidtab = ksu_selinux_ss_ptr->sidtab;
++    live_policy.latest_granting = ksu_selinux_ss_ptr->latest_granting;
++    policy = &live_policy;
++#endif
+     rc = backup_string_to_context_struct(&backup_sepolicy->policydb, &policy->policydb, backup_sepolicy->sidtab,
+                                          scontext2, &context, policy->latest_granting, SECSID_NULL);
+     if (rc)
+         goto out_unlock;
+ 
+     // update backup sidtab first
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 19, 0)
++    rc = ksu_sidtab_context_to_sid(&backup_sepolicy->policydb, backup_sepolicy->sidtab, &context, &backup_sid);
++    if (!rc)
++        rc = ksu_sidtab_context_to_sid(&policy->policydb, policy->sidtab, &context, sid);
++#else
+     rc = sidtab_context_to_sid(backup_sepolicy->sidtab, &context, &backup_sid);
+     if (!rc)
+         rc = sidtab_context_to_sid(policy->sidtab, &context, sid);
++#endif
+     context_destroy(&context);
+     if (rc == -ESTALE) {
+         // retry after live policy reload
+@@ -1153,6 +1605,7 @@ static int context_struct_to_string(struct policydb *p, struct context *context,
+     return 0;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
+ static int sidtab_entry_to_string(struct policydb *p, struct sidtab *sidtab, struct sidtab_entry *entry,
+                                   char **scontext, u32 *scontext_len)
+ {
+@@ -1166,13 +1619,18 @@ static int sidtab_entry_to_string(struct policydb *p, struct sidtab *sidtab, str
+         sidtab_sid2str_put(sidtab, entry, *scontext, *scontext_len);
+     return rc;
+ }
++#endif
+ 
+ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u32 sid, char **scontext,
+                                                u32 *scontext_len)
+ {
+     struct policydb *policydb;
+     struct sidtab *sidtab;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
+     struct sidtab_entry *entry;
++#else
++    struct context *context;
++#endif
+     int rc = 0;
+ 
+     if (scontext)
+@@ -1185,6 +1643,7 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
+     sidtab = policy->sidtab;
+ 
+     // removed: force
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
+     entry = sidtab_search_entry(sidtab, sid);
+     if (!entry) {
+         pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, sid);
+@@ -1194,6 +1653,17 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
+     // removed: only_invalid
+ 
+     rc = sidtab_entry_to_string(policydb, sidtab, entry, scontext, scontext_len);
++#else
++    // 4.19: sidtab_search() returns struct context *; no sid2str cache
++    context = ksu_sidtab_search(sidtab, sid);
++    if (!context) {
++        pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, sid);
++        rc = -EINVAL;
++        goto out_unlock;
++    }
++
++    rc = context_struct_to_string(policydb, context, scontext, scontext_len);
++#endif
+ 
+ out_unlock:
+     return rc;
+@@ -1228,13 +1698,21 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
+     struct type_datum *target;
+     u32 masked = 0;
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++    source = flex_array_get_ptr(policydb->type_val_to_struct_array, scontext->type - 1);
++#else
+     source = policydb->type_val_to_struct[scontext->type - 1];
++#endif
+     BUG_ON(!source);
+ 
+     if (!source->bounds)
+         return;
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++    target = flex_array_get_ptr(policydb->type_val_to_struct_array, tcontext->type - 1);
++#else
+     target = policydb->type_val_to_struct[tcontext->type - 1];
++#endif
+     BUG_ON(!target);
+ 
+     memset(&lo_avd, 0, sizeof(lo_avd));
+@@ -1479,8 +1957,15 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
+      */
+     avkey.target_class = tclass;
+     avkey.specified = AVTAB_AV | AVTAB_XPERMS;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++    sattr = flex_array_get(policydb->type_attr_map_array, scontext->type - 1);
++    tattr = flex_array_get(policydb->type_attr_map_array, tcontext->type - 1);
++    BUG_ON(!sattr);
++    BUG_ON(!tattr);
++#else
+     sattr = &policydb->type_attr_map_array[scontext->type - 1];
+     tattr = &policydb->type_attr_map_array[tcontext->type - 1];
++#endif
+     ebitmap_for_each_positive_bit(sattr, snode, i)
+     {
+         ebitmap_for_each_positive_bit(tattr, tnode, j)
+diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
+index 003f86b6..07e37679 100644
+--- a/kernel/feature/sucompat.c
++++ b/kernel/feature/sucompat.c
+@@ -16,6 +16,7 @@
+ #include <linux/ptrace.h>
+ 
+ #include "arch.h"
++#include "infra/kernel_syms.h"
+ #include "policy/allowlist.h"
+ #include "policy/feature.h"
+ #include "klog.h" // IWYU pragma: keep
+@@ -93,7 +94,7 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
+ 
+     char path[sizeof(su_path) + 1];
+     memset(path, 0, sizeof(path));
+-    strncpy_from_user_nofault(path, *filename_user, sizeof(path));
++    ksu_strncpy_from_unsafe_user(path, *filename_user, sizeof(path));
+ 
+     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
+         old_cred = override_creds(ksu_cred);
+@@ -128,7 +129,7 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
+ 
+     char path[sizeof(su_path) + 1];
+     memset(path, 0, sizeof(path));
+-    strncpy_from_user_nofault(path, *filename_user, sizeof(path));
++    ksu_strncpy_from_unsafe_user(path, *filename_user, sizeof(path));
+ 
+     if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
+         old_cred = override_creds(ksu_cred);
+diff --git a/kernel/feature/uts_spoof.c b/kernel/feature/uts_spoof.c
+index 384cda3d..77de24f5 100644
+--- a/kernel/feature/uts_spoof.c
++++ b/kernel/feature/uts_spoof.c
+@@ -3,6 +3,7 @@
+ 
+ #include "uts_spoof.h"
+ #include "infra/symbol_resolver.h"
++#include "infra/kernel_syms.h"
+ #include "klog.h"
+ 
+ static void do_spoof_version(struct rw_semaphore *sem, struct uts_namespace *ns,
+@@ -11,7 +12,9 @@ static void do_spoof_version(struct rw_semaphore *sem, struct uts_namespace *ns,
+     if (sem) {
+         down_write(sem);
+     } else {
+-        down_write(&uts_sem);
++        /* uts_sem is unexported data; the registry pointer is resolved at
++         * module init, which fails before any of this can run if missing. */
++        down_write(ksu_uts_sem);
+     }
+ 
+     if (ns) {
+@@ -33,7 +36,7 @@ static void do_spoof_version(struct rw_semaphore *sem, struct uts_namespace *ns,
+     if (sem) {
+         up_write(sem);
+     } else {
+-        up_write(&uts_sem);
++        up_write(ksu_uts_sem);
+     }
+ 
+     if (ns) {
+diff --git a/kernel/hook/arm64/patch_memory.c b/kernel/hook/arm64/patch_memory.c
+index fdbb5dea..aee2c801 100644
+--- a/kernel/hook/arm64/patch_memory.c
++++ b/kernel/hook/arm64/patch_memory.c
+@@ -8,73 +8,44 @@
+ #include "../patch_memory.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "linux/cpumask.h"
++#include "linux/errno.h"
+ #include "linux/gfp.h" // IWYU pragma: keep
+ #include "linux/uaccess.h"
+ #include "linux/stop_machine.h"
+ #include "asm/cacheflush.h"
+-#include "asm-generic/fixmap.h"
++#include "asm/memory.h"
++#include "asm/pgtable.h"
++#include "asm/pgtable-hwdef.h"
+ 
+-// https://github.com/fuqiuluo/ovo/blob/f7da411458e87d32438dc14fce5a3313ed0c967e/ovo/mmuhack.c#L21
++#include "infra/kernel_syms.h"
+ 
+-// Translate a kernel virtual address to a physical address by walking the
+-// init_mm page tables. Returns the physical address on success, or writes
+-// a non-zero error to *err. Callers must check *err before using the result,
+-// since physical address 0 is a valid address.
+-unsigned long phys_from_virt(unsigned long addr, int *err)
+-{
+-    struct mm_struct *mm = &init_mm;
+-    pgd_t *pgd;
+-    p4d_t *p4d;
+-    pud_t *pud;
+-    pmd_t *pmd;
+-    pte_t *pte;
+-
+-    *err = 0;
+-
+-    pgd = pgd_offset(mm, addr);
+-    if (pgd_none(*pgd) || pgd_bad(*pgd))
+-        goto fail;
+-
+-    p4d = p4d_offset(pgd, addr);
+-    if (p4d_none(*p4d) || p4d_bad(*p4d))
+-        goto fail;
+-#if defined(p4d_leaf)
+-    if (p4d_leaf(*p4d)) {
+-        return __p4d_to_phys(*p4d) + ((addr & ~P4D_MASK));
+-    }
+-#endif
+-
+-    pud = pud_offset(p4d, addr);
+-    if (pud_none(*pud) || pud_bad(*pud))
+-        goto fail;
+-#if defined(pud_leaf)
+-    if (pud_leaf(*pud)) {
+-        return __pud_to_phys(*pud) + ((addr & ~PUD_MASK));
+-    }
+-#endif
+-
+-    pmd = pmd_offset(pud, addr);
+-#if defined(pmd_leaf)
+-    if (pmd_leaf(*pmd)) {
+-        return __pmd_to_phys(*pmd) + ((addr & ~PMD_MASK));
+-    }
+-#endif
+-
+-    if (pmd_none(*pmd) || pmd_bad(*pmd))
+-        goto fail;
+-
+-    pte = pte_offset_kernel(pmd, addr);
+-    if (!pte)
+-        goto fail;
+-    if (!pte_present(*pte))
+-        goto fail;
+-
+-    return __pte_to_phys(*pte) + ((addr & ~PAGE_MASK));
+-
+-fail:
+-    *err = -ENOENT;
+-    return 0;
+-}
++/*
++ * vivo 4.19 (kona) target: init_mm, swapper_pg_dir and the fixmap
++ * setters are name-stripped from kallsyms and unexported, so neither a
++ * page-table walk nor the FIX_TEXT_POKE fixmap can be used here.
++ *
++ * Instead we use the kernel's own live remap primitive,
++ * update_mapping_prot() (kallsyms-named, unexported, resolved through
++ * the symbol registry): it rewrites existing entries in init_mm.pgd and
++ * broadcasts a TLB flush, and is exactly what mark_rodata_ro() uses at
++ * boot. On this kernel the rodata segment is mapped without contiguous
++ * hints (map_kernel(), NO_CONT_MAPPINGS), so permission-only updates
++ * are allowed by pgattr_change_is_safe(); the rodata interior is
++ * section-mapped, so the remap must be done on full 2MB section
++ * granularity (a partial update of a section-mapped pmd would hit
++ * BUG_ON(pmd_sect) in alloc_init_cont_pte()).
++ *
++ * Strategy per target:
++ *  - inside .rodata: try a direct probe write first (also covers
++ *    kernels built without STRICT_KERNEL_RWX); on -EFAULT, flip the
++ *    containing 2MB section to PAGE_KERNEL, write, flip back to
++ *    PAGE_KERNEL_RO. Sections straddling __end_rodata are rejected so
++ *    the restore never makes non-rodata image pages read-only.
++ *  - elsewhere (.data etc.): direct probe write only.
++ *  - .text is never remapped: the text segment allows contiguous hints,
++ *    and live updates of PTE_CONT entries are rejected by
++ *    pgattr_change_is_safe() (BUG_ON). No current caller patches text.
++ */
+ 
+ // This function appears in 5.14:
+ // https://github.com/torvalds/linux/commit/fade9c2c6ee2baea7df8e6059b3f143c681e5ce4#diff-fc9ef24572e183c6c049b5ae8029762159787f8669d909452bdf40db748f94a7L52
+@@ -104,50 +75,49 @@ struct patch_text_info {
+ };
+ 
+ // Implementation of arbitrary kernel address modification.
+-// We could certainly modify the PTE of the target address to make it writable,
+-// but this would violate the protection mechanisms of some vendor components
+-// (such as MTK's MKP, see ^1) at higher EL levels. Fortunately, the kernel's
+-// `aarch64_insn_write` function works fine, which I believe is achieved by
+-// modifying memory using fixmaps (MKP's kernel module reports the fixmap address
+-// to its hypervisor, which might be used to determine whether such memory
+-// modification is "normal" kernel behavior, see ^1). However, we cannot use the
+-// `aarch64_insn_write` function directly. First, it can only write 4 bytes
+-// at a time. Secondly, there's a bug in modifying the kernel's rodata (in our
+-// case, syscall table). The `patch_map` function uses `vmalloc_to_page` to
+-// obtain the target's physical address, but `vmalloc_to_page` doesn't handle
+-// huge page mapping correctly (before version 5.13, see ^2).
+-// Therefore, we need to obtain the target's physical address and use `fixmap` to
+-// map and poke it manually. Currently, no patch_lock is held, since I think it's
+-// not a big problem because we are in stop_machine.
+-// ^1: https://github.com/NothingOSS/android_kernel_device_modules_6.1_nothing_mt6878/blob/957dac185efe46cbf6336b0fff9516d84c8cd78f/drivers/misc/mediatek/mkp/mkp_main.c#L29
+-// ^2: https://github.com/torvalds/linux/commit/c0eb315ad9719e41ce44708455cc69df7ac9f3f8
+ // Runs under stop_machine; propagate errors without console output.
+ static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
+ {
+-    unsigned long p = (unsigned long)dst;
++    unsigned long va = (unsigned long)dst;
++    unsigned long sec_size = 1UL << PMD_SHIFT;
++    unsigned long sec_va, sec_pa;
+     int ret;
+ 
+-    int phy_err;
+-    unsigned long phy = phys_from_virt(p, &phy_err);
+-    if (phy_err) {
+-        ret = phy_err;
+-        goto err;
+-    }
+-
+-    void *map = set_fixmap_offset(FIX_TEXT_POKE0, phy);
+-
+-    ret = (int)copy_to_kernel_nofault(map, src, len);
+-
+-    clear_fixmap(FIX_TEXT_POKE0);
+-
++    /* Fast path: succeeds for writable targets (.data) and for kernels
++     * built without STRICT_KERNEL_RWX. */
++    ret = (int)probe_kernel_write(dst, src, len);
++    if (!ret)
++        goto out;
++
++    /* Read-only rodata needs the remap dance; everything else (.text,
++     * exception tables) is refused: remapping those ranges is either
++     * rejected by the kernel's live-mapping checks (PTE_CONT entries in
++     * the text segment) or would flip unrelated pages read-only. */
++    if (va < ksu___start_rodata || va >= ksu___end_rodata)
++        return ret;
++
++    sec_va = va & ~(sec_size - 1);
++    if (sec_va < ksu___start_rodata || sec_va + sec_size > ksu___end_rodata)
++        return -EPERM;
++
++    /* The pmd-level update needs a section-aligned physical address;
++     * kimage_voffset is 2MB aligned on this device (aligned image
++     * placement), but verify instead of assuming. */
++    sec_pa = sec_va - kimage_voffset;
++    if (sec_pa & (sec_size - 1))
++        return -EPERM;
++
++    ksu_update_mapping_prot(sec_pa, sec_va, sec_size, PAGE_KERNEL);
++    ret = (int)probe_kernel_write(dst, src, len);
++    ksu_update_mapping_prot(sec_pa, sec_va, sec_size, PAGE_KERNEL_RO);
++
++out:
+     if (!ret) {
+         if (flags & KSU_PATCH_TEXT_FLUSH_ICACHE)
+             ksu_flush_icache((uintptr_t)dst, (uintptr_t)dst + len);
+         if (flags & KSU_PATCH_TEXT_FLUSH_DCACHE)
+             ksu_flush_dcache(dst, len);
+     }
+-
+-err:
+     return ret;
+ }
+ 
+diff --git a/kernel/hook/arm64/syscall_hook.c b/kernel/hook/arm64/syscall_hook.c
+index f8d052c3..749258b4 100644
+--- a/kernel/hook/arm64/syscall_hook.c
++++ b/kernel/hook/arm64/syscall_hook.c
+@@ -4,7 +4,9 @@
+ 
+ #include <linux/kallsyms.h>
+ #include <linux/mutex.h>
++#include <linux/uaccess.h>
+ #include <asm/cacheflush.h>
++#include <asm/unistd.h>
+ #include "infra/symbol_resolver.h"
+ #include "../patch_memory.h"
+ #include "arch.h"
+@@ -28,6 +30,36 @@ static DEFINE_MUTEX(hooked_entries_lock);
+ static struct syscall_hook_entry hooked_entries[16];
+ static int hooked_count = 0;
+ 
++/*
++ * The target kernel strips sys_call_table and __arm64_sys_ni_syscall from
++ * kallsyms, so they cannot be resolved by name. Their offsets relative to
++ * kallsyms_lookup_name (kln) were extracted from the device image; kln
++ * itself is resolvable by name through the module parameter (see
++ * symbol_resolver.c).
++ */
++#define KSU_KLN_SYS_CALL_TABLE_OFF 0x18386b8UL
++#define KSU_KLN_NI_SYSCALL_OFF 0xb6aa0UL
++
++static unsigned long ksu_kln_address(void)
++{
++    return find_kernel_symbol_exact("kallsyms_lookup_name");
++}
++
++/*
++ * Do not blindly trust the delta-derived table address: verify the first
++ * and last slots are readable through probe_kernel_read (exported on the
++ * target) before any raw dereference, so a wrong offset fails cleanly
++ * instead of faulting.
++ */
++static bool ksu_syscall_table_readable(const void *table)
++{
++    unsigned long v;
++
++    if (probe_kernel_read(&v, table, sizeof(v)))
++        return false;
++    return !probe_kernel_read(&v, (const char *)table + sizeof(syscall_fn_t) * (__NR_syscalls - 1), sizeof(v));
++}
++
+ static int patch_syscall_table(int nr, syscall_fn_t fn)
+ {
+     if (ksu_syscall_table == NULL)
+@@ -124,6 +156,13 @@ static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
+ 
+     ni_syscall = (unsigned long)ksu_resolve_symbol_for_functable_hook("__arm64_sys_ni_syscall");
+ 
++    if (!ni_syscall) {
++        unsigned long kln = ksu_kln_address();
++
++        if (kln)
++            ni_syscall = kln - KSU_KLN_NI_SYSCALL_OFF;
++    }
++
+     pr_info("sys_ni_syscall: 0x%lx\n", ni_syscall);
+ 
+     if (!ni_syscall)
+@@ -204,11 +243,23 @@ void __init ksu_syscall_hook_init(void)
+     memset(syscall_hooks, 0, sizeof(syscall_hooks));
+ 
+     ksu_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("sys_call_table");
++    if (!ksu_syscall_table) {
++        unsigned long kln = ksu_kln_address();
++
++        if (kln)
++            ksu_syscall_table = (syscall_fn_t *)(kln + KSU_KLN_SYS_CALL_TABLE_OFF);
++    }
+     pr_info("sys_call_table=0x%lx", (unsigned long)ksu_syscall_table);
+ 
+     if (!ksu_syscall_table)
+         return;
+ 
++    if (!ksu_syscall_table_readable(ksu_syscall_table)) {
++        pr_err("sys_call_table failed readability check\n");
++        ksu_syscall_table = NULL;
++        return;
++    }
++
+     // Find one ni_syscall slot for the dispatcher
+     if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
+         pr_err("failed to find ni_syscall slot for dispatcher\n");
+diff --git a/kernel/hook/lsm_hook.c b/kernel/hook/lsm_hook.c
+index 4598c6bc..52f93f40 100644
+--- a/kernel/hook/lsm_hook.c
++++ b/kernel/hook/lsm_hook.c
+@@ -8,6 +8,7 @@
+ #include <linux/string.h>
+ 
+ #include "infra/symbol_resolver.h"
++#include "infra/kernel_syms.h"
+ #include "hook/lsm_hook.h"
+ #include "hook/patch_memory.h"
+ #include "klog.h" // IWYU pragma: keep
+@@ -284,7 +285,8 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook)
+         goto out_unlock;
+     }
+     unsigned long heads_size = sizeof(struct security_hook_heads);
+-    if (!kallsyms_lookup_size_offset(heads_addr, &heads_size, NULL)) {
++    /* kallsyms_lookup_size_offset() is unexported on 4.19; use the registry. */
++    if (!ksu_kallsyms_lookup_size_offset(heads_addr, &heads_size, NULL)) {
+         pr_warn("lookup head size failed");
+     }
+ 
+diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
+index 75f02309..d6499d01 100644
+--- a/kernel/hook/syscall_hook_manager.c
++++ b/kernel/hook/syscall_hook_manager.c
+@@ -1,5 +1,6 @@
+ #include "linux/printk.h"
+ #include <linux/kprobes.h>
++#include <linux/limits.h>
+ #include <linux/tracepoint.h>
+ #include <asm/syscall.h>
+ #include <linux/ptrace.h>
+@@ -11,6 +12,7 @@
+ #include <linux/compat.h>
+ 
+ #include "arch.h"
++#include "infra/kernel_syms.h"
+ #include "infra/symbol_resolver.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "hook/syscall_hook_manager.h"
+@@ -220,7 +222,13 @@ static void __init ksu_register_sys_enter(void)
+ 
+     init_tp_probes();
+     ksu_mark_running_process();
+-    ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
++    /*
++     * register_trace_prio_sys_enter() expands to a reference to
++     * __tracepoint_sys_enter, which the target kernel strips from kallsyms
++     * and does not export. Call the exported registration helper directly
++     * with the tracepoint pointer from the symbol registry instead.
++     */
++    ret = tracepoint_probe_register_prio(ksu_tracepoint_sys_enter, ksu_sys_enter_handler, NULL, INT_MIN);
+     if (ret) {
+         pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
+         remove_tp_probes();
+@@ -259,7 +267,7 @@ void __exit ksu_syscall_hook_manager_exit(void)
+ #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+     if (sys_enter_registered) {
+         remove_tp_probes();
+-        unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
++        tracepoint_probe_unregister(ksu_tracepoint_sys_enter, ksu_sys_enter_handler, NULL);
+         tracepoint_synchronize_unregister();
+         ksu_unmark_all_process();
+         pr_info("hook_manager: sys_enter tracepoint unregistered\n");
+diff --git a/kernel/hook/tp_marker.c b/kernel/hook/tp_marker.c
+index 96eb6bc5..b1d2f69a 100644
+--- a/kernel/hook/tp_marker.c
++++ b/kernel/hook/tp_marker.c
+@@ -7,6 +7,7 @@
+ 
+ #include "policy/allowlist.h"
+ #include "selinux/selinux.h"
++#include "infra/kernel_syms.h"
+ 
+ static DEFINE_SPINLOCK(tracepoint_reg_lock);
+ static bool ksu_only_listener;
+@@ -45,11 +46,11 @@ void ksu_set_only_listener_locked(bool only_listener)
+ 
+     // Preserve manual marks when another listener joins or leaves
+     WRITE_ONCE(ksu_only_listener, only_listener);
+-    read_lock(&tasklist_lock);
++    read_lock(ksu_tasklist_lock);
+     for_each_process_thread (p, t) {
+         set_syscall_tracepoint(t, !only_listener || ksu_task_marked(t));
+     }
+-    read_unlock(&tasklist_lock);
++    read_unlock(ksu_tasklist_lock);
+ }
+ 
+ void ksu_mark_task(struct task_struct *t, bool mark)
+@@ -78,11 +79,11 @@ static void handle_process_mark(bool mark)
+ {
+     struct task_struct *p, *t;
+ 
+-    read_lock(&tasklist_lock);
++    read_lock(ksu_tasklist_lock);
+     for_each_process_thread (p, t) {
+         ksu_mark_task(t, mark);
+     }
+-    read_unlock(&tasklist_lock);
++    read_unlock(ksu_tasklist_lock);
+ }
+ 
+ void ksu_mark_all_process(void)
+@@ -101,13 +102,13 @@ void ksu_mark_running_process(void)
+     unsigned long flags;
+ 
+     ksu_tp_marker_lock(&flags);
+-    read_lock(&tasklist_lock);
++    read_lock(ksu_tasklist_lock);
+     for_each_process_thread (p, t) {
+         if (t->pid != 1 && !t->mm) {
+             // skip kernel threads, but always allow pid 1
+             continue;
+         }
+-        const struct cred *cred = get_task_cred(t);
++        const struct cred *cred = ksu_get_task_cred(t);
+         int uid = cred->uid.val;
+         bool ksu_root_process = uid == 0 && is_task_ksu_domain(cred);
+         bool is_zygote_process = is_zygote(cred);
+@@ -117,7 +118,7 @@ void ksu_mark_running_process(void)
+         ksu_mark_task(t, ksu_root_process || is_zygote_process || is_shell || is_init || ksu_is_allow_uid(uid));
+         put_cred(cred);
+     }
+-    read_unlock(&tasklist_lock);
++    read_unlock(ksu_tasklist_lock);
+     ksu_tp_marker_unlock(&flags);
+ }
+ 
+@@ -129,7 +130,7 @@ int ksu_get_task_mark(pid_t pid)
+     int marked = -ESRCH;
+ 
+     rcu_read_lock();
+-    task = find_task_by_vpid(pid);
++    task = ksu_find_task_by_vpid(pid);
+     if (task)
+         marked = ksu_task_marked(task);
+     rcu_read_unlock();
+@@ -145,7 +146,7 @@ int ksu_set_task_mark(pid_t pid, bool mark)
+     int ret = -ESRCH;
+ 
+     rcu_read_lock();
+-    task = find_task_by_vpid(pid);
++    task = ksu_find_task_by_vpid(pid);
+     if (task) {
+         ksu_mark_task(task, mark);
+         ret = 0;
+diff --git a/kernel/include/util.h b/kernel/include/util.h
+index f49c2860..87f64a36 100644
+--- a/kernel/include/util.h
++++ b/kernel/include/util.h
+@@ -10,9 +10,12 @@
+ #include <linux/cred.h>
+ #include <linux/ptrace.h>
+ #include <linux/uaccess.h>
++#include <asm/unistd.h>
+ 
+ #include "arch.h"
+ #include "avc.h"
++#include "hook/syscall_hook.h"
++#include "infra/kernel_syms.h"
+ 
+ #if defined(__aarch64__)
+ #define KSU_SYS_PREFIX(name) __arm64_sys_##name
+@@ -30,18 +33,29 @@ static_assert(1 == 0, "Unsupported architecture!");
+  * - tries to copy unistd's syscall()
+  *
+  * usage: ksyscall(close, fd);
++ *
++ * The target kernel strips every __arm64_sys_* wrapper from kallsyms and
++ * does not export them, so the wrappers can be neither linked nor looked
++ * up by name. The syscall table entries use the same pt_regs calling
++ * convention as the wrappers, so call through the resolved table instead.
+  */
+ #define __ksyscall(name, a, b, c, d, e, f)                                                                             \
+     ({                                                                                                                 \
+-        extern long KSU_SYS_PREFIX(name)(const struct pt_regs *);                                                      \
+-        struct pt_regs __ksu_regs = { 0 };                                                                             \
+-        PT_REGS_SYSCALL_PARM1(&__ksu_regs) = (unsigned long)(a);                                                       \
+-        PT_REGS_PARM2(&__ksu_regs) = (unsigned long)(b);                                                               \
+-        PT_REGS_PARM3(&__ksu_regs) = (unsigned long)(c);                                                               \
+-        PT_REGS_SYSCALL_PARM4(&__ksu_regs) = (unsigned long)(d);                                                       \
+-        PT_REGS_PARM5(&__ksu_regs) = (unsigned long)(e);                                                               \
+-        PT_REGS_PARM6(&__ksu_regs) = (unsigned long)(f);                                                               \
+-        (long)KSU_SYS_PREFIX(name)(&__ksu_regs);                                                                       \
++        long __ksu_ret = -ENOSYS;                                                                                      \
++        if (likely(ksu_syscall_table)) {                                                                               \
++            syscall_fn_t __ksu_fn = (syscall_fn_t)READ_ONCE(ksu_syscall_table[__NR_##name]);                           \
++            if (likely(__ksu_fn)) {                                                                                    \
++                struct pt_regs __ksu_regs = { 0 };                                                                     \
++                PT_REGS_SYSCALL_PARM1(&__ksu_regs) = (unsigned long)(a);                                              \
++                PT_REGS_PARM2(&__ksu_regs) = (unsigned long)(b);                                                       \
++                PT_REGS_PARM3(&__ksu_regs) = (unsigned long)(c);                                                       \
++                PT_REGS_SYSCALL_PARM4(&__ksu_regs) = (unsigned long)(d);                                               \
++                PT_REGS_PARM5(&__ksu_regs) = (unsigned long)(e);                                                       \
++                PT_REGS_SYSCALL_PARM6(&__ksu_regs) = (unsigned long)(f);                                               \
++                __ksu_ret = __ksu_fn(&__ksu_regs);                                                                     \
++            }                                                                                                          \
++        }                                                                                                              \
++        __ksu_ret;                                                                                                     \
+     })
+ 
+ // https://elixir.bootlin.com/musl/v1.2.6/source/src/internal/syscall.h#L45
+@@ -93,7 +107,21 @@ static inline struct file *ksu_filp_open_nonotify(const char *path, int flags)
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+ #define ksu_avc_has_perm_compat(...) avc_has_perm(__VA_ARGS__)
+ #else
+-#define ksu_avc_has_perm_compat(...) avc_has_perm(&selinux_state, __VA_ARGS__)
++/*
++ * Pre-6.6 kernels pass the selinux_state pointer to avc_has_perm, but the
++ * target kernel does not export it. Route through the registry pointer
++ * resolved at init (infra/kernel_syms.c) instead.
++ */
++#define ksu_avc_has_perm_compat(...) ksu_avc_has_perm(ksu_selinux_state_ptr, __VA_ARGS__)
++#endif
++
++/*
++ * selinux_cred() only appeared with the shared LSM cred blob in 5.1. On
++ * 4.19 the SELinux cred blob is cred->security itself.
++ */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
++#include "objsec.h"
++#define selinux_cred(cred) ((struct task_security_struct *)(cred)->security)
+ #endif
+ 
+ #endif
+diff --git a/kernel/infra/file_wrapper.c b/kernel/infra/file_wrapper.c
+index 795d94da..3f0bba07 100644
+--- a/kernel/infra/file_wrapper.c
++++ b/kernel/infra/file_wrapper.c
+@@ -95,7 +95,8 @@ static int ksu_wrapper_iopoll(struct kiocb *kiocb, struct io_comp_batch *icb, un
+     kiocb->ki_filp = orig;
+     return orig->f_op->iopoll(kiocb, icb, v);
+ }
+-#else
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
++/* f_op->iopoll appeared with io_uring in 5.1; 4.19 has no such member. */
+ static int ksu_wrapper_iopoll(struct kiocb *kiocb, bool spin)
+ {
+     struct ksu_file_wrapper *data = kiocb->ki_filp->private_data;
+@@ -307,11 +308,14 @@ static ssize_t ksu_wrapper_copy_file_range(struct file *file_in, loff_t pos_in,
+ 
+ // no REMAP_FILE_DEDUP: use file_in
+ // https://cs.android.com/android/kernel/superproject/+/common-android-mainline:common/fs/read_write.c;l=1598-1599;drc=398da7defe218d3e51b0f3bdff75147e28125b60
+-// https://cs.android.com/android/kernel/superproject/+/common-android-mainline:common/fs/remap_range.c;l=403-404;drc=398da7defe218d3e51b0f3bdff75147e28125b60
+ // REMAP_FILE_DEDUP: use file_out
+ // https://cs.android.com/android/kernel/superproject/+/common-android-mainline:common/fs/remap_range.c;l=483-484;drc=398da7defe218d3e51b0f3bdff75147e28125b60
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
++/* remap_file_range replaced clone_file_range in 4.20; 4.19 has neither
++ * REMAP_FILE_DEDUP nor this fops member, so the wrapper simply does not
++ * support FICLONE there. */
+ static loff_t ksu_wrapper_remap_file_range(struct file *file_in, loff_t pos_in, struct file *file_out, loff_t pos_out,
+-                                           loff_t len, unsigned int remap_flags)
++                                            loff_t len, unsigned int remap_flags)
+ {
+     if (remap_flags & REMAP_FILE_DEDUP) {
+         struct ksu_file_wrapper *data = file_out->private_data;
+@@ -323,6 +327,7 @@ static loff_t ksu_wrapper_remap_file_range(struct file *file_in, loff_t pos_in,
+         return orig->f_op->remap_file_range(orig, pos_in, file_out, pos_out, len, remap_flags);
+     }
+ }
++#endif
+ 
+ static int ksu_wrapper_fadvise(struct file *fp, loff_t off1, loff_t off2, int flags)
+ {
+@@ -363,7 +368,9 @@ static struct ksu_file_wrapper *ksu_create_file_wrapper(struct file *fp)
+     p->ops.write = fp->f_op->write ? ksu_wrapper_write : NULL;
+     p->ops.read_iter = fp->f_op->read_iter ? ksu_wrapper_read_iter : NULL;
+     p->ops.write_iter = fp->f_op->write_iter ? ksu_wrapper_write_iter : NULL;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
+     p->ops.iopoll = fp->f_op->iopoll ? ksu_wrapper_iopoll : NULL;
++#endif
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+     p->ops.iterate = fp->f_op->iterate ? ksu_wrapper_iterate : NULL;
+ #endif
+@@ -394,7 +401,9 @@ static struct ksu_file_wrapper *ksu_create_file_wrapper(struct file *fp)
+     p->ops.fallocate = fp->f_op->fallocate ? ksu_wrapper_fallocate : NULL;
+     p->ops.show_fdinfo = fp->f_op->show_fdinfo ? ksu_wrapper_show_fdinfo : NULL;
+     p->ops.copy_file_range = fp->f_op->copy_file_range ? ksu_wrapper_copy_file_range : NULL;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 20, 0)
+     p->ops.remap_file_range = fp->f_op->remap_file_range ? ksu_wrapper_remap_file_range : NULL;
++#endif
+     p->ops.fadvise = fp->f_op->fadvise ? ksu_wrapper_fadvise : NULL;
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+@@ -450,12 +459,21 @@ static struct inode *ksu_anon_inode_make_secure_inode(const char *name, const st
+     inode = alloc_anon_inode(anon_inode_mnt->mnt_sb);
+     if (IS_ERR(inode))
+         return inode;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+     inode->i_flags &= ~S_PRIVATE;
+     error = security_inode_init_security_anon(inode, &qname, context_inode);
+     if (error) {
+         iput(inode);
+         return ERR_PTR(error);
+     }
++#else
++    /* Mainline <5.10 (incl. this 4.19 target) has no
++     * security_inode_init_security_anon(); keep S_PRIVATE set so SELinux
++     * skips the wrapper inode instead of labeling it. */
++    (void)error;
++    (void)qname;
++    (void)context_inode;
++#endif
+     return inode;
+ }
+ 
+diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
+new file mode 100644
+index 00000000..b60b9a37
+--- /dev/null
++++ b/kernel/infra/kernel_syms.c
+@@ -0,0 +1,294 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Central registry for target-kernel symbols that are not exported.
++ *
++ * Two classes exist on this device (vivo 4.19, kona):
++ *
++ *  1. Names that survive in kallsyms but are unexported (avc_ss_reset,
++ *     avtab_*, hashtab_*, ...). Resolved once at init through the
++ *     kln-provided kallsyms_lookup_name.
++ *
++ *  2. Names vivo stripped from kallsyms (policydb_read, policydb_write,
++ *     policydb_destroy, policydb_load_isids, do_mount). These are computed
++ *     as fixed deltas from kallsyms_lookup_name, extracted from the device
++ *     Image. The deltas are cross-checked at init against
++ *     security_load_policy / security_read_policy, which are still
++ *     kallsyms-named: a mismatch means the image does not match and we
++ *     refuse to touch policy or mount memory.
++ */
++#include <linux/compiler.h>
++#include <linux/errno.h>
++#include <linux/find.h>
++#include <linux/gfp.h>
++#include <linux/kernel.h>
++#include <linux/printk.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "infra/kernel_syms.h"
++#include "infra/symbol_resolver.h"
++
++/*
++ * kallsyms_lookup_name-relative offsets on the target image
++ * (4.19.152-perf+, _text 0xffffff8008080000, kln 0xffffff80081c81f0).
++ * Extracted with scripts/dis-policy.py / dis-fingerprint.py from the
++ * boot image; verify with the anchors before use.
++ */
++#define KSU_KLN_SECURITY_LOAD_POLICY 0x371340UL
++#define KSU_KLN_SECURITY_READ_POLICY 0x373F98UL
++#define KSU_KLN_POLICYDB_READ        0x369A20UL
++#define KSU_KLN_POLICYDB_WRITE       0x36B260UL
++#define KSU_KLN_POLICYDB_DESTROY     0x369218UL
++#define KSU_KLN_POLICYDB_LOAD_ISIDS  0x369758UL
++#define KSU_KLN_DO_MOUNT             0x16607F0UL
++
++void (*ksu_policydb_destroy)(struct policydb *p);
++int (*ksu_policydb_load_isids)(struct policydb *p, struct sidtab *s);
++int (*ksu_policydb_read)(struct policydb *p, void *fp);
++int (*ksu_policydb_write)(struct policydb *p, void *fp);
++long (*ksu_do_mount)(const char *dev_name, const char __user *dir_name, const char *type, unsigned long flags,
++                     void *data);
++
++struct avtab_node *(*ksu_avtab_search_node)(struct avtab *h, struct avtab_key *key);
++struct avtab_node *(*ksu_avtab_search_node_next)(struct avtab_node *node, int specified);
++struct avtab_node *(*ksu_avtab_insert_nonunique)(struct avtab *h, struct avtab_key *key, struct avtab_datum *datum);
++int (*ksu_avtab_alloc)(struct avtab *h, u32 nslot);
++void (*ksu_avtab_destroy)(struct avtab *h);
++int (*ksu_hashtab_insert)(struct hashtab *h, void *k, void *d);
++void *(*ksu_hashtab_search)(struct hashtab *h, const void *k);
++void (*ksu_hashtab_destroy)(struct hashtab *h);
++int (*ksu_ebitmap_get_bit)(struct ebitmap *e, unsigned long bit);
++void (*ksu_ebitmap_destroy)(struct ebitmap *e);
++int (*ksu_ebitmap_cpy)(struct ebitmap *dst, struct ebitmap *src);
++
++int (*ksu_avc_has_perm)(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, u32 requested,
++                        struct avc_audit_data *auditdata);
++int (*ksu_avc_ss_reset)(struct selinux_avc *avc, u32 seqno);
++void (*ksu_selnl_notify_policyload)(u32 seqno);
++void (*ksu_selinux_status_update_policyload)(struct selinux_state *state, u32 seqno);
++
++int (*ksu_mls_context_to_sid)(struct policydb *p, char oldc, char *scontext, struct context *context,
++                              struct sidtab *s, u32 def_sid);
++int (*ksu_mls_compute_context_len)(struct policydb *p, struct context *context);
++void (*ksu_mls_sid_to_context)(struct policydb *p, struct context *context, char **scontext);
++int (*ksu_mls_context_isvalid)(struct policydb *p, struct context *c);
++void (*ksu_cond_compute_av)(struct avtab *ctab, struct avtab_key *key, struct av_decision *avd,
++                            struct extended_perms *xperms);
++void (*ksu_services_compute_xperms_drivers)(struct extended_perms *xperms, struct avtab_node *node);
++int (*ksu_context_add_hash)(struct policydb *policydb, struct context *context);
++
++struct selinux_state *ksu_selinux_state_ptr;
++struct selinux_ss *ksu_selinux_ss_ptr;
++const struct proc_ns_operations *ksu_mntns_operations;
++
++int (*ksu_task_work_add)(struct task_struct *task, struct callback_head *twork, bool notify);
++void *(*ksu_ns_get_path)(struct path *path, struct task_struct *task, const struct proc_ns_operations *ns_ops);
++void (*ksu_put_seccomp_filter)(struct task_struct *tsk);
++int (*ksu_ksys_mount)(char __user *dev_name, char __user *dir_name, char __user *type, unsigned long flags,
++                      void __user *data);
++int (*ksu_ksys_umount)(char __user *name, int flags);
++long (*ksu_strncpy_from_unsafe_user)(char *dst, const void __user *unsafe_addr, long count);
++int (*ksu_kallsyms_lookup_size_offset)(unsigned long addr, unsigned long *symbolsize, unsigned long *offset);
++struct tracepoint *ksu_tracepoint_sys_enter;
++struct tracepoint *ksu_tracepoint_sys_exit;
++
++struct fsnotify_group *(*ksu_fsnotify_alloc_group)(const struct fsnotify_ops *ops);
++void (*ksu_fsnotify_init_mark)(struct fsnotify_mark *mark, struct fsnotify_group *group);
++int (*ksu_fsnotify_add_mark)(struct fsnotify_mark *mark, fsnotify_connp_t *connp, unsigned int type,
++                             int allow_dups);
++void (*ksu_fsnotify_destroy_mark)(struct fsnotify_mark *mark, struct fsnotify_group *group);
++void (*ksu_fsnotify_put_mark)(struct fsnotify_mark *mark);
++void (*ksu_fsnotify_destroy_group)(struct fsnotify_group *group);
++struct user_struct *(*ksu_alloc_uid)(kuid_t uid);
++void (*ksu_free_uid)(struct user_struct *up);
++const struct cred *(*ksu_get_task_cred)(struct task_struct *task);
++void (*ksu_change_pid)(struct task_struct *task, enum pid_type type, struct pid *pid);
++struct task_struct *(*ksu_find_task_by_vpid)(pid_t nr);
++struct rw_semaphore *ksu_uts_sem;
++rwlock_t *ksu_tasklist_lock;
++void (*ksu_update_mapping_prot)(phys_addr_t phys, unsigned long virt, phys_addr_t size, pgprot_t prot);
++unsigned long ksu___start_rodata;
++unsigned long ksu___end_rodata;
++
++struct kmem_cache *ksu_ebitmap_node_cachep;
++
++/* Vendored copy of the 4.19 ebitmap_set_bit(), see the header comment. */
++int ksu_ebitmap_set_bit(struct ebitmap *e, unsigned long bit, int value)
++{
++    struct ebitmap_node *n, *prev, *new;
++
++    prev = NULL;
++    n = e->node;
++    while (n && n->startbit <= bit) {
++        if ((n->startbit + EBITMAP_SIZE) > bit) {
++            if (value) {
++                ebitmap_node_set_bit(n, bit);
++            } else {
++                unsigned int s;
++
++                ebitmap_node_clr_bit(n, bit);
++
++                s = find_first_bit(n->maps, EBITMAP_SIZE);
++                if (s < EBITMAP_SIZE)
++                    return 0;
++
++                /* drop this node from the bitmap */
++                if (!n->next) {
++                    /* this was the highest map within the bitmap */
++                    if (prev)
++                        e->highbit = prev->startbit + EBITMAP_SIZE;
++                    else
++                        e->highbit = 0;
++                }
++                if (prev)
++                    prev->next = n->next;
++                else
++                    e->node = n->next;
++                kmem_cache_free(ksu_ebitmap_node_cachep, n);
++            }
++            return 0;
++        }
++        prev = n;
++        n = n->next;
++    }
++
++    if (!value)
++        return 0;
++
++    new = kmem_cache_zalloc(ksu_ebitmap_node_cachep, GFP_ATOMIC);
++    if (!new)
++        return -ENOMEM;
++
++    new->startbit = bit - (bit % EBITMAP_SIZE);
++    ebitmap_node_set_bit(new, bit);
++
++    if (!n)
++        /* this node will be the highest map within the bitmap */
++        e->highbit = new->startbit + EBITMAP_SIZE;
++
++    if (prev) {
++        new->next = prev->next;
++        prev->next = new;
++    } else {
++        new->next = e->node;
++        e->node = new;
++    }
++
++    return 0;
++}
++
++struct ksu_sym {
++    const char *name;
++    void *slot;
++};
++
++static struct ksu_sym ksu_syms[] = {
++    { "avc_has_perm", &ksu_avc_has_perm },
++    { "avc_ss_reset", &ksu_avc_ss_reset },
++    { "selnl_notify_policyload", &ksu_selnl_notify_policyload },
++    { "selinux_status_update_policyload", &ksu_selinux_status_update_policyload },
++    { "mls_context_to_sid", &ksu_mls_context_to_sid },
++    { "mls_compute_context_len", &ksu_mls_compute_context_len },
++    { "mls_sid_to_context", &ksu_mls_sid_to_context },
++    { "mls_context_isvalid", &ksu_mls_context_isvalid },
++    { "cond_compute_av", &ksu_cond_compute_av },
++    { "services_compute_xperms_drivers", &ksu_services_compute_xperms_drivers },
++    { "context_add_hash", &ksu_context_add_hash },
++    { "avtab_alloc", &ksu_avtab_alloc },
++    { "avtab_destroy", &ksu_avtab_destroy },
++    { "avtab_insert_nonunique", &ksu_avtab_insert_nonunique },
++    { "avtab_search_node", &ksu_avtab_search_node },
++    { "avtab_search_node_next", &ksu_avtab_search_node_next },
++    { "hashtab_insert", &ksu_hashtab_insert },
++    { "hashtab_search", &ksu_hashtab_search },
++    { "hashtab_destroy", &ksu_hashtab_destroy },
++    { "ebitmap_get_bit", &ksu_ebitmap_get_bit },
++    { "ebitmap_destroy", &ksu_ebitmap_destroy },
++    { "ebitmap_cpy", &ksu_ebitmap_cpy },
++    { "ebitmap_node_cachep", &ksu_ebitmap_node_cachep },
++    { "selinux_state", &ksu_selinux_state_ptr },
++    { "selinux_ss", &ksu_selinux_ss_ptr },
++    { "mntns_operations", &ksu_mntns_operations },
++    { "task_work_add", &ksu_task_work_add },
++    { "ns_get_path", &ksu_ns_get_path },
++    { "put_seccomp_filter", &ksu_put_seccomp_filter },
++    { "ksys_mount", &ksu_ksys_mount },
++    { "ksys_umount", &ksu_ksys_umount },
++    { "strncpy_from_unsafe_user", &ksu_strncpy_from_unsafe_user },
++    { "kallsyms_lookup_size_offset", &ksu_kallsyms_lookup_size_offset },
++    { "__tracepoint_sys_enter", &ksu_tracepoint_sys_enter },
++    { "__tracepoint_sys_exit", &ksu_tracepoint_sys_exit },
++    { "fsnotify_alloc_group", &ksu_fsnotify_alloc_group },
++    { "fsnotify_init_mark", &ksu_fsnotify_init_mark },
++    { "fsnotify_add_mark", &ksu_fsnotify_add_mark },
++    { "fsnotify_destroy_mark", &ksu_fsnotify_destroy_mark },
++    { "fsnotify_put_mark", &ksu_fsnotify_put_mark },
++    { "fsnotify_destroy_group", &ksu_fsnotify_destroy_group },
++    { "alloc_uid", &ksu_alloc_uid },
++    { "free_uid", &ksu_free_uid },
++    { "get_task_cred", &ksu_get_task_cred },
++    { "change_pid", &ksu_change_pid },
++    { "find_task_by_vpid", &ksu_find_task_by_vpid },
++    { "uts_sem", &ksu_uts_sem },
++    { "tasklist_lock", &ksu_tasklist_lock },
++    { "update_mapping_prot", &ksu_update_mapping_prot },
++    { "__start_rodata", &ksu___start_rodata },
++    { "__end_rodata", &ksu___end_rodata },
++};
++
++static int ksu_resolve_deltas(void)
++{
++    unsigned long kln, a;
++
++    kln = find_kernel_symbol_exact("kallsyms_lookup_name");
++    if (!kln) {
++        pr_err("kernel_syms: kallsyms_lookup_name unresolvable; is the kln param set?\n");
++        return -ENOENT;
++    }
++
++    a = find_kernel_symbol_exact("security_load_policy");
++    if (a != kln + KSU_KLN_SECURITY_LOAD_POLICY) {
++        pr_err("kernel_syms: security_load_policy mismatch: 0x%lx != kln+0x%lx (kln 0x%lx)\n", a,
++               KSU_KLN_SECURITY_LOAD_POLICY, kln);
++        return -ENOENT;
++    }
++    a = find_kernel_symbol_exact("security_read_policy");
++    if (a != kln + KSU_KLN_SECURITY_READ_POLICY) {
++        pr_err("kernel_syms: security_read_policy mismatch: 0x%lx != kln+0x%lx (kln 0x%lx)\n", a,
++               KSU_KLN_SECURITY_READ_POLICY, kln);
++        return -ENOENT;
++    }
++
++    ksu_policydb_read = (typeof(ksu_policydb_read))(kln + KSU_KLN_POLICYDB_READ);
++    ksu_policydb_write = (typeof(ksu_policydb_write))(kln + KSU_KLN_POLICYDB_WRITE);
++    ksu_policydb_destroy = (typeof(ksu_policydb_destroy))(kln + KSU_KLN_POLICYDB_DESTROY);
++    ksu_policydb_load_isids = (typeof(ksu_policydb_load_isids))(kln + KSU_KLN_POLICYDB_LOAD_ISIDS);
++    ksu_do_mount = (typeof(ksu_do_mount))(kln + KSU_KLN_DO_MOUNT);
++    return 0;
++}
++
++int ksu_kernel_syms_init(void)
++{
++    int i, ret;
++
++    ret = ksu_resolve_deltas();
++    if (ret)
++        return ret;
++
++    for (i = 0; i < ARRAY_SIZE(ksu_syms); i++) {
++        unsigned long addr = find_kernel_symbol_exact(ksu_syms[i].name);
++
++        if (!addr) {
++            pr_err("kernel_syms: %s not found\n", ksu_syms[i].name);
++            ret = -ENOENT;
++            continue;
++        }
++        *(unsigned long *)ksu_syms[i].slot = addr;
++    }
++    if (ret)
++        return ret;
++
++    pr_info("kernel_syms: %lu symbols resolved, policydb_read 0x%lx, do_mount 0x%lx\n", ARRAY_SIZE(ksu_syms),
++            (unsigned long)ksu_policydb_read, (unsigned long)ksu_do_mount);
++    return 0;
++}
+diff --git a/kernel/infra/kernel_syms.h b/kernel/infra/kernel_syms.h
+new file mode 100644
+index 00000000..f6c53c8a
+--- /dev/null
++++ b/kernel/infra/kernel_syms.h
+@@ -0,0 +1,150 @@
++#ifndef __KSU_KERNEL_SYMS_H
++#define __KSU_KERNEL_SYMS_H
++
++#include <linux/compiler.h>
++#include <linux/cred.h>
++#include <linux/fsnotify.h>
++#include <linux/kallsyms.h>
++#include <linux/pid.h>
++#include <linux/proc_ns.h>
++#include <linux/rwsem.h>
++#include <linux/sched.h>
++#include <linux/seccomp.h>
++#include <linux/spinlock_types.h>
++#include <linux/task_work.h>
++#include <linux/tracepoint.h>
++#include <linux/types.h>
++#include <linux/uid.h>
++#include <asm/pgtable-types.h>
++
++#include "ss/avtab.h"
++#include "ss/ebitmap.h"
++#include "ss/hashtab.h"
++#include "ss/policydb.h"
++
++struct selinux_state;
++struct selinux_ss;
++struct selinux_avc;
++struct avc_audit_data;
++struct av_decision;
++struct extended_perms;
++struct kmem_cache;
++
++int ksu_kernel_syms_init(void);
++
++/*
++ * The target kernel (vivo 4.19) strips some symbol names from kallsyms
++ * entirely, so they cannot be resolved by name. These are computed as
++ * fixed deltas from kallsyms_lookup_name; the deltas are validated at
++ * init time against anchors that are still kallsyms-named (see
++ * kernel_syms.c).
++ */
++extern void (*ksu_policydb_destroy)(struct policydb *p);
++extern int (*ksu_policydb_load_isids)(struct policydb *p, struct sidtab *s);
++extern int (*ksu_policydb_read)(struct policydb *p, void *fp);
++extern int (*ksu_policydb_write)(struct policydb *p, void *fp);
++extern long (*ksu_do_mount)(const char *dev_name, const char __user *dir_name, const char *type, unsigned long flags,
++                            void *data);
++
++/* Present in kallsyms but not exported: resolved by name at init. */
++extern struct avtab_node *(*ksu_avtab_search_node)(struct avtab *h, struct avtab_key *key);
++extern struct avtab_node *(*ksu_avtab_search_node_next)(struct avtab_node *node, int specified);
++extern struct avtab_node *(*ksu_avtab_insert_nonunique)(struct avtab *h, struct avtab_key *key,
++                                                        struct avtab_datum *datum);
++extern int (*ksu_avtab_alloc)(struct avtab *h, u32 nslot);
++extern void (*ksu_avtab_destroy)(struct avtab *h);
++extern int (*ksu_hashtab_insert)(struct hashtab *h, void *k, void *d);
++extern void *(*ksu_hashtab_search)(struct hashtab *h, const void *k);
++extern void (*ksu_hashtab_destroy)(struct hashtab *h);
++extern int (*ksu_ebitmap_get_bit)(struct ebitmap *e, unsigned long bit);
++extern void (*ksu_ebitmap_destroy)(struct ebitmap *e);
++extern int (*ksu_ebitmap_cpy)(struct ebitmap *dst, struct ebitmap *src);
++
++extern int (*ksu_avc_has_perm)(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, u32 requested,
++                               struct avc_audit_data *auditdata);
++extern int (*ksu_avc_ss_reset)(struct selinux_avc *avc, u32 seqno);
++extern void (*ksu_selnl_notify_policyload)(u32 seqno);
++extern void (*ksu_selinux_status_update_policyload)(struct selinux_state *state, u32 seqno);
++
++/*
++ * SELinux policy engine helpers used by kernel/feature/selinux_hide.c:
++ * kallsyms-named on the target but unexported, so they are resolved by
++ * name at init like the rest of the registry.
++ */
++extern int (*ksu_mls_context_to_sid)(struct policydb *p, char oldc, char *scontext, struct context *context,
++                                     struct sidtab *s, u32 def_sid);
++extern int (*ksu_mls_compute_context_len)(struct policydb *p, struct context *context);
++extern void (*ksu_mls_sid_to_context)(struct policydb *p, struct context *context, char **scontext);
++extern int (*ksu_mls_context_isvalid)(struct policydb *p, struct context *c);
++extern void (*ksu_cond_compute_av)(struct avtab *ctab, struct avtab_key *key, struct av_decision *avd,
++                                   struct extended_perms *xperms);
++extern void (*ksu_services_compute_xperms_drivers)(struct extended_perms *xperms, struct avtab_node *node);
++extern int (*ksu_context_add_hash)(struct policydb *policydb, struct context *context);
++
++extern struct selinux_state *ksu_selinux_state_ptr;
++extern struct selinux_ss *ksu_selinux_ss_ptr;
++extern const struct proc_ns_operations *ksu_mntns_operations;
++
++extern int (*ksu_task_work_add)(struct task_struct *task, struct callback_head *twork, bool notify);
++extern void *(*ksu_ns_get_path)(struct path *path, struct task_struct *task, const struct proc_ns_operations *ns_ops);
++extern void (*ksu_put_seccomp_filter)(struct task_struct *tsk);
++extern int (*ksu_ksys_mount)(char __user *dev_name, char __user *dir_name, char __user *type, unsigned long flags,
++                             void __user *data);
++extern int (*ksu_ksys_umount)(char __user *name, int flags);
++extern long (*ksu_strncpy_from_unsafe_user)(char *dst, const void __user *unsafe_addr, long count);
++extern int (*ksu_kallsyms_lookup_size_offset)(unsigned long addr, unsigned long *symbolsize, unsigned long *offset);
++extern struct tracepoint *ksu_tracepoint_sys_enter;
++extern struct tracepoint *ksu_tracepoint_sys_exit;
++
++/*
++ * 4.19 fsnotify API used by the package observer (kallsyms-named,
++ * unexported). fsnotify_add_inode_mark() is a static inline over
++ * unexported fsnotify_add_mark(), so callers use the registry entry
++ * directly with &inode->i_fsnotify_marks.
++ */
++extern struct fsnotify_group *(*ksu_fsnotify_alloc_group)(const struct fsnotify_ops *ops);
++extern void (*ksu_fsnotify_init_mark)(struct fsnotify_mark *mark, struct fsnotify_group *group);
++extern int (*ksu_fsnotify_add_mark)(struct fsnotify_mark *mark, fsnotify_connp_t *connp, unsigned int type,
++                                    int allow_dups);
++extern void (*ksu_fsnotify_destroy_mark)(struct fsnotify_mark *mark, struct fsnotify_group *group);
++extern void (*ksu_fsnotify_put_mark)(struct fsnotify_mark *mark);
++extern void (*ksu_fsnotify_destroy_group)(struct fsnotify_group *group);
++
++/* user_struct refcounting (kallsyms-named, unexported). */
++extern struct user_struct *(*ksu_alloc_uid)(kuid_t uid);
++extern void (*ksu_free_uid)(struct user_struct *up);
++
++/* task/cred helpers (kallsyms-named, unexported). */
++extern const struct cred *(*ksu_get_task_cred)(struct task_struct *task);
++extern void (*ksu_change_pid)(struct task_struct *task, enum pid_type type, struct pid *pid);
++extern struct task_struct *(*ksu_find_task_by_vpid)(pid_t nr);
++
++/* Data symbols (kallsyms-named, unexported). */
++extern struct rw_semaphore *ksu_uts_sem;
++extern rwlock_t *ksu_tasklist_lock;
++
++/*
++ * arm64 4.19 image remapping: update_mapping_prot() is the kernel's own
++ * live remap primitive (what mark_rodata_ro() uses at boot); the section
++ * markers bound the read-only region that needs the remap dance in
++ * hook/arm64/patch_memory.c.
++ */
++extern void (*ksu_update_mapping_prot)(phys_addr_t phys, unsigned long virt, phys_addr_t size, pgprot_t prot);
++extern unsigned long ksu___start_rodata;
++extern unsigned long ksu___end_rodata;
++
++/*
++ * ebitmap_set_bit is name-stripped too, so a copy is vendored here. It
++ * allocates from the kernel's own ebitmap_node_cachep (resolved by name,
++ * the data symbol survived stripping) so that nodes inserted into kernel
++ * ebitmaps are freed correctly by the kernel's ebitmap_destroy().
++ */
++extern struct kmem_cache *ksu_ebitmap_node_cachep;
++int ksu_ebitmap_set_bit(struct ebitmap *e, unsigned long bit, int value);
++
++static inline void ksu_ebitmap_init(struct ebitmap *e)
++{
++    memset(e, 0, sizeof(*e));
++}
++
++#endif
+diff --git a/kernel/infra/su_mount_ns.c b/kernel/infra/su_mount_ns.c
+index 5f6551bc..066c9b19 100644
+--- a/kernel/infra/su_mount_ns.c
++++ b/kernel/infra/su_mount_ns.c
+@@ -12,17 +12,40 @@
+ #include <linux/slab.h>
+ #include <linux/syscalls.h>
+ #include <linux/task_work.h>
++#include <linux/uaccess.h>
+ #include <linux/version.h>
+ #include <uapi/linux/mount.h>
+ 
+ #include "arch.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "ksu.h"
++#include "infra/kernel_syms.h"
+ #include "infra/su_mount_ns.h"
+ #include "util.h"
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+ extern int path_mount(const char *dev_name, struct path *path, const char *type_page, unsigned long flags,
+                       void *data_page);
++#else
++/*
++ * 4.19: do_mount() takes the mount target as a user pointer. The target
++ * kernel strips its name from kallsyms, so it comes from the registry
++ * (ksu_do_mount); wrap the call in set_fs(KERNEL_DS) so a kernel string
++ * can be passed as dir_name.
++ */
++static int ksu_path_mount(const char *dev_name, const char *dir_name, const char *type_page, unsigned long flags,
++                         void *data_page)
++{
++    mm_segment_t old_fs;
++    long ret;
++
++    old_fs = get_fs();
++    set_fs(KERNEL_DS);
++    ret = ksu_do_mount(dev_name, dir_name, type_page, flags, data_page);
++    set_fs(old_fs);
++    return ret;
++}
++#endif
+ 
+ // global mode , need CAP_SYS_ADMIN and CAP_SYS_CHROOT to perform setns
+ static void ksu_mnt_ns_global(void)
+@@ -68,7 +91,9 @@ try_setns:
+         goto out;
+     }
+     struct path ns_path;
+-    long ret = ns_get_path(&ns_path, pid1_task, &mntns_operations);
++    // ns_get_path/mntns_operations are not exported on the target; use the
++    // registry pointers.
++    long ret = (long)ksu_ns_get_path(&ns_path, pid1_task, ksu_mntns_operations);
+     put_task_struct(pid1_task);
+     if (ret) {
+         pr_warn("failed get path for init mount namespace: %ld\n", ret);
+@@ -125,7 +150,11 @@ static void ksu_mnt_ns_individual(void)
+     // make root mount private
+     struct path root_path;
+     get_fs_root(current->fs, &root_path);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+     int pm_ret = path_mount(NULL, &root_path, NULL, MS_PRIVATE | MS_REC, NULL);
++#else
++    int pm_ret = ksu_path_mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL);
++#endif
+     path_put(&root_path);
+ 
+     if (pm_ret < 0) {
+diff --git a/kernel/infra/symbol_resolver.c b/kernel/infra/symbol_resolver.c
+index abf3df19..26eb3a71 100644
+--- a/kernel/infra/symbol_resolver.c
++++ b/kernel/infra/symbol_resolver.c
+@@ -10,6 +10,21 @@
+ 
+ #include "infra/symbol_resolver.h"
+ 
++/*
++ * The target kernel (vivo msm-4.19) neither exports kallsyms_lookup_name /
++ * kallsyms_lookup nor keeps their names in kallsyms. The exploit loader passes
++ * the address of kallsyms_lookup_name as the "kln" module parameter — the same
++ * contract as the PA2170 kit module, so the existing root script needs no
++ * changes. Every other symbol is then resolved by name through this pointer.
++ */
++static unsigned long ksu_kln;
++module_param_named(kln, ksu_kln, ulong, 0);
++MODULE_PARM_DESC(kln, "address of kallsyms_lookup_name in the target kernel");
++
++static unsigned long (*ksu_kallsyms_lookup_name)(const char *name);
++static const char *(*ksu_kallsyms_lookup)(unsigned long addr, unsigned long *symbolsize,
++                                          unsigned long *offset, char **modname, char *namebuf);
++
+ // https://github.com/torvalds/linux/commit/89245600941e4e0f87d77f60ee269b5e61ef4e49
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+ #define USE_KCFI 1
+@@ -71,12 +86,19 @@ unsigned long __nocfi find_kernel_symbol_exact(const char *symbol_name)
+     char *module_name = NULL;
+     char buf[KSYM_SYMBOL_LEN];
+ 
+-    addr = kallsyms_lookup_name(symbol_name);
+-    // check if it is kernel symbol
+-    kallsyms_lookup(addr, NULL, NULL, &module_name, buf);
+-    if (unlikely(module_name)) {
+-        pr_warn("ignore symbol %s of module %s\n", symbol_name, module_name);
++    if (unlikely(!ksu_kallsyms_lookup_name))
++        return 0;
++
++    addr = ksu_kallsyms_lookup_name(symbol_name);
++    if (!addr)
+         return 0;
++    // check if it is kernel symbol
++    if (ksu_kallsyms_lookup) {
++        ksu_kallsyms_lookup(addr, NULL, NULL, &module_name, buf);
++        if (unlikely(module_name)) {
++            pr_warn("ignore symbol %s of module %s\n", symbol_name, module_name);
++            return 0;
++        }
+     }
+     return addr;
+ }
+@@ -376,8 +398,20 @@ int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *a
+ 
+ void __init ksu_init_symbol_resolver()
+ {
++    if (ksu_kln) {
++        ksu_kallsyms_lookup_name = (typeof(ksu_kallsyms_lookup_name))ksu_kln;
++        pr_info("symbol resolver: kln=0x%lx\n", ksu_kln);
++    } else {
++        pr_err("symbol resolver: kln param not set, runtime symbol resolution disabled\n");
++        return;
++    }
++
++    ksu_kallsyms_lookup = (typeof(ksu_kallsyms_lookup))find_kernel_symbol_exact("kallsyms_lookup");
++    if (!ksu_kallsyms_lookup) {
++        pr_warn("kallsyms_lookup not found, module symbol check disabled\n");
++    }
+ #if !ALWAYS_HAVE_ON_EACH_SYMBOL
+-    kallsyms_on_each_symbol_fn = find_kernel_symbol_exact("kallsyms_on_each_symbol");
++    kallsyms_on_each_symbol_fn = (typeof(kallsyms_on_each_symbol_fn))find_kernel_symbol_exact("kallsyms_on_each_symbol");
+     if (!kallsyms_on_each_symbol_fn) {
+         pr_warn("kallsyms_on_each_symbol not found!\n");
+     }
+diff --git a/kernel/kernel_compat.h b/kernel/kernel_compat.h
+index c0def8c9..16e5891d 100644
+--- a/kernel/kernel_compat.h
++++ b/kernel/kernel_compat.h
+@@ -2,6 +2,7 @@
+ #define __KSU_H_KERNEL_COMPAT
+ 
+ #include <linux/fs.h>
++#include <linux/uaccess.h>
+ #include <linux/version.h>
+ 
+ /*
+@@ -13,7 +14,17 @@
+ static long ksu_copy_from_user_retry(void *to, const void __user *from,
+                                      unsigned long count)
+ {
+-    long ret = copy_from_user_nofault(to, from, count);
++    long ret;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
++    ret = copy_from_user_nofault(to, from, count);
++#else
++    /*
++     * copy_from_user_nofault is the 5.8+ rename of probe_user_read,
++     * which this 4.19 tree provides and exports. Both return 0 on
++     * success and -EFAULT on fault, so the retry logic is unchanged.
++     */
++    ret = probe_user_read(to, from, count);
++#endif
+     if (likely(!ret))
+         return ret;
+ 
+diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
+index 4d48e8b6..b8513d6b 100644
+--- a/kernel/manager/pkg_observer.c
++++ b/kernel/manager/pkg_observer.c
+@@ -5,11 +5,13 @@
+ #include <linux/fsnotify_backend.h>
+ #include <linux/sched.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ #include <linux/rculist.h>
+ #include <linux/task_work.h>
+ #include <linux/version.h>
+ #include "klog.h" // IWYU pragma: keep
+ #include "manager/throne_tracker.h"
++#include "infra/kernel_syms.h"
+ 
+ // Older kernels use a boolean task_work notification argument.
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) && !defined(TWA_RESUME)
+@@ -54,7 +56,7 @@ static void ksu_defer_track_throne(void)
+         goto skipped;
+ 
+     cb->func = ksu_track_throne_tw_func;
+-    if (!task_work_add(current, cb, TWA_RESUME))
++    if (!ksu_task_work_add(current, cb, TWA_RESUME))
+         return;
+ 
+     kfree(cb);
+@@ -62,6 +64,7 @@ skipped:
+     pr_warn("defer track_throne failed, skipping scan\n");
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
+ static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct inode *inode, struct inode *dir,
+                                   const struct qstr *file_name, u32 cookie)
+ {
+@@ -75,6 +78,29 @@ static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct i
+     }
+     return 0;
+ }
++#else
++/* 4.19: fsnotify_ops has handle_event() with a raw (NUL-terminated)
++ * file_name, not the 5.x handle_inode_event() with a struct qstr. */
++static int ksu_handle_event(struct fsnotify_group *group, struct inode *inode, u32 mask, const void *data,
++                            int data_type, const unsigned char *file_name, u32 cookie,
++                            struct fsnotify_iter_info *iter_info)
++{
++    (void)group;
++    (void)inode;
++    (void)data;
++    (void)data_type;
++    (void)cookie;
++    (void)iter_info;
++
++    if (mask & FS_ISDIR)
++        return 0;
++    if (file_name && strncmp((const char *)file_name, "packages.list", 14) == 0) {
++        pr_info("packages.list detected: %d\n", mask);
++        ksu_defer_track_throne();
++    }
++    return 0;
++}
++#endif
+ 
+ static void ksu_free_mark(struct fsnotify_mark *mark)
+ {
+@@ -82,7 +108,11 @@ static void ksu_free_mark(struct fsnotify_mark *mark)
+ }
+ 
+ static const struct fsnotify_ops ksu_ops = {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 1, 0)
+     .handle_inode_event = ksu_handle_inode_event,
++#else
++    .handle_event = ksu_handle_event,
++#endif
+     .free_mark = ksu_free_mark,
+ };
+ 
+@@ -94,11 +124,13 @@ static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark
+     if (!m)
+         return -ENOMEM;
+ 
+-    fsnotify_init_mark(m, g);
++    ksu_fsnotify_init_mark(m, g);
+     m->mask = mask;
+ 
+-    if (fsnotify_add_inode_mark(m, inode, 0)) {
+-        fsnotify_put_mark(m);
++    /* 4.19: fsnotify_add_inode_mark() is a static inline over unexported
++     * fsnotify_add_mark(); call the registry entry directly. */
++    if (ksu_fsnotify_add_mark(m, &inode->i_fsnotify_marks, FSNOTIFY_OBJ_TYPE_INODE, 0)) {
++        ksu_fsnotify_put_mark(m);
+         return -EINVAL;
+     }
+     *out = m;
+@@ -130,8 +162,8 @@ static int watch_one_dir(struct watch_dir *wd)
+ static void unwatch_one_dir(struct watch_dir *wd)
+ {
+     if (wd->mark) {
+-        fsnotify_destroy_mark(wd->mark, g);
+-        fsnotify_put_mark(wd->mark);
++        ksu_fsnotify_destroy_mark(wd->mark, g);
++        ksu_fsnotify_put_mark(wd->mark);
+         wd->mark = NULL;
+     }
+     if (wd->inode) {
+@@ -153,7 +185,8 @@ int ksu_observer_init(void)
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+     g = fsnotify_alloc_group(&ksu_ops, 0);
+ #else
+-    g = fsnotify_alloc_group(&ksu_ops);
++    /* fsnotify_alloc_group() is unexported on 4.19; use the registry. */
++    g = ksu_fsnotify_alloc_group(&ksu_ops);
+ #endif
+     if (IS_ERR(g))
+         return PTR_ERR(g);
+@@ -167,6 +200,6 @@ void __exit ksu_observer_exit(void)
+ {
+     unwatch_one_dir(&g_watch);
+     // Wait for mark callbacks before module code is freed.
+-    fsnotify_destroy_group(g);
++    ksu_fsnotify_destroy_group(g);
+     pr_info("observer exit done\n");
+ }
+diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
+index 0aa3c5f6..ee74e6e0 100644
+--- a/kernel/policy/allowlist.c
++++ b/kernel/policy/allowlist.c
+@@ -25,9 +25,15 @@
+ #include "policy/uid_policy.h"
+ #include "uapi/supercall.h"
+ #include "manager/manager_identity.h"
++#include "infra/kernel_syms.h"
+ #include "infra/su_mount_ns.h"
+ #include "feature/shell_su_adb_only.h"
+ 
++// Older kernels use a boolean task_work notification argument.
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) && !defined(TWA_RESUME)
++#define TWA_RESUME true
++#endif
++
+ #define FILE_MAGIC 0x7f4b5355 // ' KSU', u32
+ #define FILE_FORMAT_VERSION 4 // u32
+ 
+@@ -540,7 +546,7 @@ void ksu_persistent_allow_list()
+         goto put_task;
+     }
+     cb->func = do_persistent_allow_list;
+-    if (task_work_add(tsk, cb, TWA_RESUME)) {
++    if (ksu_task_work_add(tsk, cb, TWA_RESUME)) {
+         kfree(cb);
+         pr_warn("save_allow_list add task_work failed\n");
+     }
+@@ -559,11 +565,14 @@ static void migrate_profile(u32 version, struct app_profile *profile)
+         if (profile->allow_su) {
+             domain = profile->rp_config.profile.selinux_domain;
+             if (strncmp(domain, "u:r:su:s0", domain_len) == 0) {
+-                strscpy_pad(domain, KSU_DEFAULT_SELINUX_DOMAIN, domain_len);
++                /* strscpy_pad() is 5.2+; emulate it on older kernels */
++                ssize_t copied = strscpy(domain, KSU_DEFAULT_SELINUX_DOMAIN, domain_len);
++                if (copied >= 0)
++                    memset(domain + copied, 0, domain_len - copied);
+                 pr_info("migrated domain of profile: %s\n", profile->key);
+             }
+         }
+-        fallthrough;
++        /* fall through */
+     case 3:
+         if (profile->allow_su) {
+             profile->rp_config.profile.flags = FLAG_KSU_NO_NEW_PRIVS;
+diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
+index 20bf5fff..b3cba3c5 100644
+--- a/kernel/policy/app_profile.c
++++ b/kernel/policy/app_profile.c
+@@ -1,4 +1,5 @@
+ #include "hook/patch_memory.h"
++#include "infra/kernel_syms.h"
+ #include "infra/symbol_resolver.h"
+ #include "linux/kallsyms.h"
+ #include <linux/capability.h>
+@@ -66,7 +67,9 @@ void setup_groups(struct root_profile *profile, struct cred *cred)
+     put_group_info(group_info);
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+ void seccomp_filter_release(struct task_struct *tsk);
++#endif
+ 
+ // https://cs.android.com/android/_/android/kernel/common/+/5346453405bf12d7ed6003f45dd47b71744fe1be
+ // Some 15-6.6 kernel have this backport while others don't have, e.g. Pixel 10
+@@ -103,7 +106,9 @@ static void disable_seccomp(void)
+ 
+     current->seccomp.mode = 0;
+     current->seccomp.filter = NULL;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+     atomic_set(&current->seccomp.filter_count, 0);
++#endif
+     spin_unlock_irq(&current->sighand->siglock);
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+@@ -120,7 +125,13 @@ static void disable_seccomp(void)
+     fake->sighand = NULL;
+ #endif
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+     seccomp_filter_release(fake);
++#else
++    /* 4.19: put_seccomp_filter(struct task_struct *) drops the filter
++     * refs the fake inherited from current; it never touches sighand. */
++    ksu_put_seccomp_filter(fake);
++#endif
+     kfree(fake);
+ }
+ 
+@@ -175,13 +186,13 @@ int escape_with_root_profile(void)
+      * https://github.com/torvalds/linux/blob/v5.14/kernel/sys.c
+      * https://github.com/torvalds/linux/blob/v5.14/kernel/cred.c
+      */
+-    new_user = alloc_uid(cred->uid);
++    new_user = ksu_alloc_uid(cred->uid);
+     if (!new_user) {
+         ret = -ENOMEM;
+         goto out_abort_creds;
+     }
+ 
+-    free_uid(cred->user);
++    ksu_free_uid(cred->user);
+     cred->user = new_user;
+ 
+     // v5.14+ added cred->ucounts, so we must refresh it after changing uid/user:
+diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
+index 2c1aae2c..d7676fb0 100644
+--- a/kernel/runtime/ksud_integration.c
++++ b/kernel/runtime/ksud_integration.c
+@@ -31,6 +31,7 @@
+ #include "hook/syscall_hook.h"
+ #include "hook/syscall_event_bridge.h"
+ #include "preinit/preinit.h"
++#include "infra/kernel_syms.h"
+ 
+ // clang-format off
+ static const char KERNEL_SU_RC[] =
+@@ -138,7 +139,7 @@ static bool check_argv(struct user_arg_ptr argv, int index, const char *expected
+     if (!p || IS_ERR(p))
+         goto fail;
+ 
+-    if (strncpy_from_user_nofault(buf, p, buf_len) <= 0)
++    if (ksu_strncpy_from_unsafe_user(buf, p, buf_len) <= 0)
+         goto fail;
+ 
+     buf[buf_len - 1] = '\0';
+@@ -627,10 +628,12 @@ static long ksu_sys_fstat(const struct pt_regs *regs)
+         void __user *st_size_ptr = statbuf + offsetof(struct stat, st_size);
+         long size, new_size;
+         size_t extra = ksu_rc_len + module_rc_len;
+-        if (!copy_from_user_nofault(&size, st_size_ptr, sizeof(long))) {
++        /* probe_user_read/write are the pre-5.8 names of
++         * copy_from/to_user_nofault, exported by this 4.19 tree. */
++        if (!probe_user_read(&size, st_size_ptr, sizeof(long))) {
+             new_size = size + extra;
+             pr_info("adding rc len: %ld -> %ld (static=%zu module=%zu)", size, new_size, ksu_rc_len, module_rc_len);
+-            if (!copy_to_user_nofault(st_size_ptr, &new_size, sizeof(long))) {
++            if (!probe_user_write(st_size_ptr, &new_size, sizeof(long))) {
+                 pr_info("added rc len");
+             } else {
+                 pr_err("add rc len failed: statbuf 0x%lx", (unsigned long)st_size_ptr);
+diff --git a/kernel/selinux/inode.c b/kernel/selinux/inode.c
+index 1aa11cc1..050ed478 100644
+--- a/kernel/selinux/inode.c
++++ b/kernel/selinux/inode.c
+@@ -2,6 +2,7 @@
+ #include <linux/err.h>
+ #include <linux/fs.h>
+ #include <linux/uaccess.h>
++#include <linux/version.h>
+ 
+ #include "objsec.h"
+ #include "selinux/selinux.h"
+@@ -76,9 +77,17 @@ struct inode_security_struct *ksu_selinux_inode(const struct inode *inode)
+         return ERR_PTR(-EINVAL);
+     }
+     return security;
++#else
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
++    /*
++     * 4.19 has neither selinux_inode() nor an LSM blob offset: the SELinux
++     * inode blob is inode->i_security itself.
++     */
++    return (struct inode_security_struct *)inode->i_security;
+ #else
+     return selinux_inode(inode);
+ #endif
++#endif
+ }
+ 
+ struct superblock_security_struct *ksu_selinux_superblock(const struct super_block *sb)
+diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
+index fe4cfd6b..d8337c21 100644
+--- a/kernel/selinux/rules.c
++++ b/kernel/selinux/rules.c
+@@ -14,6 +14,12 @@
+ #include "ss/services.h"
+ #include "linux/lsm_audit.h" // IWYU pragma: keep
+ #include "xfrm.h"
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++#include <linux/mutex.h>
++#include <linux/spinlock.h>
++
++#include "infra/kernel_syms.h"
++#endif
+ 
+ struct selinux_policy *backup_sepolicy;
+ 
+@@ -33,27 +39,82 @@ static void reset_avc_cache(u32 seqno)
+     avc_ss_reset(seqno);
+     selnl_notify_policyload(seqno);
+     selinux_status_update_policyload(seqno);
+-#else
++#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     struct selinux_avc *avc = selinux_state.avc;
+     avc_ss_reset(avc, seqno);
+     selnl_notify_policyload(seqno);
+     selinux_status_update_policyload(&selinux_state, seqno);
++#else
++    // 4.19: all three are name-stripped on the target; go through the registry
++    ksu_avc_ss_reset(ksu_selinux_state_ptr->avc, seqno);
++    ksu_selnl_notify_policyload(seqno);
++    ksu_selinux_status_update_policyload(ksu_selinux_state_ptr, seqno);
+ #endif
+     selinux_xfrm_notify_policyload();
+ }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++/*
++ * 4.19: the live policy is struct selinux_ss (embedded policydb + sidtab
++ * pointer) behind ss->policy_rwlock; there is no selinux_state.policy. The
++ * kernel serializes its own reloads with a static mutex in services.c we
++ * cannot reach, so our apply and batch paths are serialized against each
++ * other with ksu_sepolicy_mutex and a kernel-initiated runtime policy reload
++ * racing us is accepted (nothing reloads policy on this device after boot).
++ */
++static DEFINE_MUTEX(ksu_sepolicy_mutex);
++
++// shallow snapshot of the live policy; only used while ksu_sepolicy_mutex is
++// held and never destroyed
++static struct selinux_policy *ksu_wrap_live_policy(struct selinux_policy *wrapper)
++{
++    wrapper->policydb = ksu_selinux_ss_ptr->policydb;
++    wrapper->sidtab = ksu_selinux_ss_ptr->sidtab;
++    wrapper->latest_granting = ksu_selinux_ss_ptr->latest_granting;
++    return wrapper;
++}
++
++// Install a freshly built policydb under the write lock, mirroring the
++// kernel's security_load_policy() swap. The sidtab is kept: type values of
++// the old policy are preserved, so existing SIDs stay valid.
++static u32 ksu_install_sepolicy(struct policydb *new_db)
++{
++    struct policydb old_db;
++    u32 seqno;
++
++    write_lock_irq(&ksu_selinux_ss_ptr->policy_rwlock);
++    memcpy(&old_db, &ksu_selinux_ss_ptr->policydb, sizeof(old_db));
++    memcpy(&ksu_selinux_ss_ptr->policydb, new_db, sizeof(*new_db));
++    seqno = ++ksu_selinux_ss_ptr->latest_granting;
++    write_unlock_irq(&ksu_selinux_ss_ptr->policy_rwlock);
++
++    ksu_policydb_destroy(&old_db);
++    return seqno;
++}
++#endif
++
+ void apply_kernelsu_rules()
+ {
+     struct selinux_policy *pol, *old_pol;
+     struct policydb *db;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    struct selinux_policy wrapper;
++    u32 seqno;
++#endif
+ 
+     if (!getenforce()) {
+         pr_info("SELinux permissive or disabled, apply rules!\n");
+     }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     mutex_lock(&selinux_state.policy_mutex);
+ 
+     old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
++#else
++    mutex_lock(&ksu_sepolicy_mutex);
++
++    old_pol = ksu_wrap_live_policy(&wrapper);
++#endif
+     backup_sepolicy = ksu_dup_sepolicy(old_pol);
+     if (IS_ERR(backup_sepolicy)) {
+         pr_err("failed to create backup sepolicy: %ld\n", PTR_ERR(backup_sepolicy));
+@@ -65,7 +126,11 @@ void apply_kernelsu_rules()
+             ksu_destroy_sepolicy(backup_sepolicy);
+             backup_sepolicy = NULL;
+         } else {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++            int ret = ksu_policydb_load_isids(&backup_sepolicy->policydb, backup_sepolicy->sidtab);
++#else
+             int ret = policydb_load_isids(&backup_sepolicy->policydb, backup_sepolicy->sidtab);
++#endif
+             if (ret) {
+                 pr_err("failed to load isids for backup sepolicy: %d!\n", ret);
+                 kfree(backup_sepolicy->sidtab);
+@@ -85,8 +150,10 @@ void apply_kernelsu_rules()
+     db = &pol->policydb;
+ 
+     pol->latest_granting = old_pol->latest_granting + 1;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     if (!ksu_set_original_types(db, &old_pol->policydb, pol->latest_granting))
+         pr_warn("failed to save original type metadata, use backup lookups\n");
++#endif
+ 
+     ksu_type(db, KERNEL_SU_DOMAIN, "domain");
+     ksu_permissive(db, KERNEL_SU_DOMAIN);
+@@ -163,13 +230,30 @@ void apply_kernelsu_rules()
+     ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "getpgid");
+     ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "sigkill");
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     rcu_assign_pointer(selinux_state.policy, pol);
+     synchronize_rcu();
+     ksu_destroy_sepolicy(old_pol);
+ 
+     reset_avc_cache(pol->latest_granting);
++#else
++    seqno = ksu_install_sepolicy(&pol->policydb);
++    kfree(pol);
++
++    // ksu_type_is_original() compares the stored pointer against the live
++    // policydb, whose address is stable on this kernel; the pol copy above
++    // was freed, so register the live address instead.
++    if (!ksu_set_original_types(&ksu_selinux_ss_ptr->policydb, &old_pol->policydb, seqno))
++        pr_warn("failed to save original type metadata, use backup lookups\n");
++
++    reset_avc_cache(seqno);
++#endif
+ out_unlock:
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     mutex_unlock(&selinux_state.policy_mutex);
++#else
++    mutex_unlock(&ksu_sepolicy_mutex);
++#endif
+ }
+ 
+ #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
+@@ -446,6 +530,10 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+     int ret;
+     int success_cmd_count;
+     u32 cmd_index;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    struct selinux_policy wrapper;
++    u32 seqno;
++#endif
+ 
+     if (!user_data || !data_len) {
+         return -EINVAL;
+@@ -469,9 +557,15 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+         pr_info("SELinux permissive or disabled when handle policy!\n");
+     }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     mutex_lock(&selinux_state.policy_mutex);
+ 
+     old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
++#else
++    mutex_lock(&ksu_sepolicy_mutex);
++
++    old_pol = ksu_wrap_live_policy(&wrapper);
++#endif
+     pol = ksu_dup_sepolicy(old_pol);
+     if (IS_ERR(pol)) {
+         ret = PTR_ERR(pol);
+@@ -523,6 +617,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+     }
+ 
+     pol->latest_granting = old_pol->latest_granting + 1;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     if (!ksu_advance_original_types(db, &old_pol->policydb, old_pol->latest_granting, pol->latest_granting))
+         pr_warn("failed to carry original type metadata, use backup lookups\n");
+ 
+@@ -531,13 +626,29 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+     ksu_destroy_sepolicy(old_pol);
+ 
+     reset_avc_cache(pol->latest_granting);
++#else
++    seqno = ksu_install_sepolicy(&pol->policydb);
++    kfree(pol);
++
++    // old_db is pointer-compared only; the live policydb address is stable
++    // on this kernel and matches what was registered on the previous cycle.
++    if (!ksu_advance_original_types(&ksu_selinux_ss_ptr->policydb, &ksu_selinux_ss_ptr->policydb,
++                                    old_pol->latest_granting, seqno))
++        pr_warn("failed to carry original type metadata, use backup lookups\n");
++
++    reset_avc_cache(seqno);
++#endif
+     ret = success_cmd_count;
+     goto out_unlock;
+ 
+ out_drop_new_policy:
+     ksu_destroy_sepolicy(pol);
+ out_unlock:
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     mutex_unlock(&selinux_state.policy_mutex);
++#else
++    mutex_unlock(&ksu_sepolicy_mutex);
++#endif
+ out_free:
+     kvfree(payload);
+ 
+diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
+index e5dcc4d3..c1311c10 100644
+--- a/kernel/selinux/selinux.c
++++ b/kernel/selinux/selinux.c
+@@ -5,6 +5,8 @@
+ #include "linux/version.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "ksu.h"
++#include "infra/kernel_syms.h"
++#include <security.h>
+ 
+ /*
+  * Cached SID values for frequently checked contexts.
+@@ -72,20 +74,21 @@ void setup_ksu_cred(void)
+ void setenforce(bool enforce)
+ {
+ #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
+-    selinux_state.enforcing = enforce;
++    // vivo does not export selinux_state; use the registry pointer
++    ksu_selinux_state_ptr->enforcing = enforce;
+ #endif
+ }
+ 
+ bool getenforce(void)
+ {
+ #ifdef CONFIG_SECURITY_SELINUX_DISABLE
+-    if (selinux_state.disabled) {
++    if (ksu_selinux_state_ptr->disabled) {
+         return false;
+     }
+ #endif
+ 
+ #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
+-    return selinux_state.enforcing;
++    return ksu_selinux_state_ptr->enforcing;
+ #else
+     return true;
+ #endif
+diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
+index 54bc1b9b..a5f5f28d 100644
+--- a/kernel/selinux/sepolicy.c
++++ b/kernel/selinux/sepolicy.c
+@@ -7,6 +7,7 @@
+ #include <linux/gfp.h>
+ #include <linux/printk.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ #include <linux/version.h>
+ #include <linux/vmalloc.h>
+ 
+@@ -14,6 +15,8 @@
+ #include "klog.h" // IWYU pragma: keep
+ #include "ss/symtab.h"
+ 
++#include "infra/kernel_syms.h"
++
+ #define KSU_SUPPORT_ADD_TYPE
+ 
+ //////////////////////////////////////////////////////
+@@ -81,12 +84,12 @@ static u32 ksu_original_types_generation;
+ // symtab_search is introduced on 5.9.0:
+ // https://elixir.bootlin.com/linux/v5.9-rc1/source/security/selinux/ss/symtab.h
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
+-#define symtab_search(s, name) hashtab_search((s)->table, name)
+-#define symtab_insert(s, name, datum) hashtab_insert((s)->table, name, datum)
++// 4.19: hashtab_search/hashtab_insert are not exported on the target; route
++// through the registry (3-arg insert on this kernel).
++#define symtab_search(s, name) ksu_hashtab_search((s)->table, name)
++#define symtab_insert(s, name, datum) ksu_hashtab_insert((s)->table, name, datum)
+ #endif
+ 
+-#define avtab_for_each(avtab, cur) ksu_hash_for_each(avtab.htable, avtab.nslot, cur)
+-
+ static struct avtab_node *get_avtab_node(struct policydb *db, struct avtab_key *key,
+                                          struct avtab_extended_perms *xperms)
+ {
+@@ -95,19 +98,19 @@ static struct avtab_node *get_avtab_node(struct policydb *db, struct avtab_key *
+     /* AVTAB_XPERMS entries are not necessarily unique */
+     if (key->specified & AVTAB_XPERMS) {
+         bool match = false;
+-        node = avtab_search_node(&db->te_avtab, key);
++        node = ksu_avtab_search_node(&db->te_avtab, key);
+         while (node) {
+             if ((node->datum.u.xperms->specified == xperms->specified) &&
+                 (node->datum.u.xperms->driver == xperms->driver)) {
+                 match = true;
+                 break;
+             }
+-            node = avtab_search_node_next(node, key->specified);
++            node = ksu_avtab_search_node_next(node, key->specified);
+         }
+         if (!match)
+             node = NULL;
+     } else {
+-        node = avtab_search_node(&db->te_avtab, key);
++        node = ksu_avtab_search_node(&db->te_avtab, key);
+     }
+ 
+     if (!node) {
+@@ -122,7 +125,7 @@ static struct avtab_node *get_avtab_node(struct policydb *db, struct avtab_key *
+             avdatum.u.data = key->specified == AVTAB_AUDITDENY ? ~0U : 0U;
+         }
+         /* this is used to get the node - insertion is actually unique */
+-        node = avtab_insert_nonunique(&db->te_avtab, key, &avdatum);
++        node = ksu_avtab_insert_nonunique(&db->te_avtab, key, &avdatum);
+         if (!node)
+             return NULL;
+ 
+@@ -150,6 +153,16 @@ static bool is_redundant_avtab_node(struct avtab_node *node)
+     return node->datum.u.data == 0U;
+ }
+ 
++// 4.19: avtab.htable is a flex_array of bucket heads; upstream removed the
++// flex_array usage from the avtab by v5.4.
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++#define ksu_avtab_bucket(avtab, i) flex_array_get_ptr((avtab).htable, (i))
++#define ksu_avtab_bucket_set(avtab, i, val) flex_array_put_ptr((avtab).htable, (i), (val), GFP_KERNEL)
++#else
++#define ksu_avtab_bucket(avtab, i) (avtab).htable[i]
++#define ksu_avtab_bucket_set(avtab, i, val) ((avtab).htable[i] = (val))
++#endif
++
+ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
+ {
+     int i;
+@@ -161,20 +174,20 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
+     struct avtab_node *n;
+     struct avtab_node *prev;
+ 
+-    ret = avtab_alloc(&removed, 1);
++    ret = ksu_avtab_alloc(&removed, 1);
+     if (ret < 0)
+         return false;
+ 
+     for (i = 0; i < db->te_avtab.nslot; i++) {
+         prev = NULL;
+-        for (n = db->te_avtab.htable[i]; n; prev = n, n = n->next) {
++        for (n = ksu_avtab_bucket(db->te_avtab, i); n; prev = n, n = n->next) {
+             if (n != node)
+                 continue;
+ 
+             if (prev)
+                 prev->next = n->next;
+             else
+-                db->te_avtab.htable[i] = n->next;
++                ksu_avtab_bucket_set(db->te_avtab, i, n->next);
+ 
+             if (db->te_avtab.nel > 0)
+                 db->te_avtab.nel--;
+@@ -187,16 +200,16 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
+                 // data is u32
+                 shrink_size += sizeof(n->datum.u.data);
+             n->next = NULL;
+-            removed.htable[0] = n;
++            ksu_avtab_bucket_set(removed, 0, n);
+             removed.nel = 1;
+-            avtab_destroy(&removed);
++            ksu_avtab_destroy(&removed);
+             if (db->len >= shrink_size)
+                 db->len -= shrink_size;
+             return true;
+         }
+     }
+ 
+-    avtab_destroy(&removed);
++    ksu_avtab_destroy(&removed);
+     return false;
+ }
+ 
+@@ -302,7 +315,7 @@ static bool add_rule_raw(struct policydb *db, struct type_datum *src, struct typ
+         key.specified = effect;
+ 
+         if (invert && effect != AVTAB_AUDITDENY) {
+-            node = avtab_search_node(&db->te_avtab, &key);
++            node = ksu_avtab_search_node(&db->te_avtab, &key);
+             if (!node)
+                 return true;
+         } else {
+@@ -542,6 +555,104 @@ static const struct hashtab_key_params filenametr_key_params = {
+ };
+ #endif
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++/*
++ * 4.19: filename_trans rules are keyed by the flat struct filename_trans
++ * (stype, ttype, tclass, name) with a plain {u32 otype} datum; the
++ * filename_trans_key layout arrived with v5.6. The kernel gates the lookup
++ * on filename_trans_ttypes (indexed by raw ttype, see filename_compute_type()
++ * in services.c), so the bit must be set or the rule never fires.
++ */
++static bool add_filename_trans(struct policydb *db, const char *s, const char *t, const char *c, const char *d,
++                               const char *o)
++{
++    struct type_datum *src, *tgt, *def;
++    struct class_datum *cls;
++    struct filename_trans key = {};
++    struct filename_trans_datum *trans;
++    struct filename_trans *new_key = NULL;
++    char *name = NULL;
++    int rc;
++
++    src = symtab_search(&db->p_types, s);
++    if (src == NULL) {
++        pr_warn("source type %s does not exist\n", s);
++        return false;
++    }
++    tgt = symtab_search(&db->p_types, t);
++    if (tgt == NULL) {
++        pr_warn("target type %s does not exist\n", t);
++        return false;
++    }
++    cls = symtab_search(&db->p_classes, c);
++    if (cls == NULL) {
++        pr_warn("class %s does not exist\n", c);
++        return false;
++    }
++    def = symtab_search(&db->p_types, d);
++    if (def == NULL) {
++        pr_warn("default type %s does not exist\n", d);
++        return false;
++    }
++
++    key.stype = src->value;
++    key.ttype = tgt->value;
++    key.tclass = cls->value;
++    key.name = o;
++
++    trans = ksu_hashtab_search(db->filename_trans, &key);
++    if (trans) {
++        // Duplicate, overwrite existing data and return
++        trans->otype = def->value;
++        return true;
++    }
++
++    trans = (struct filename_trans_datum *)kcalloc(1, sizeof(*trans), GFP_KERNEL);
++    if (!trans) {
++        pr_err("add_filename_trans: alloc filename_trans_datum failed\n");
++        return false;
++    }
++    new_key = (struct filename_trans *)kzalloc(sizeof(*new_key), GFP_KERNEL);
++    if (!new_key) {
++        pr_err("add_filename_trans: alloc filename_trans failed\n");
++        goto free_trans;
++    }
++    name = kstrdup(o, GFP_KERNEL);
++    if (!name) {
++        pr_err("add_filename_trans: kstrdup name failed\n");
++        goto free_key;
++    }
++    *new_key = key;
++    new_key->name = name;
++    trans->otype = def->value;
++
++    rc = ksu_ebitmap_set_bit(&db->filename_trans_ttypes, tgt->value, 1);
++    if (rc) {
++        pr_err("add_filename_trans: set ttype bit failed\n");
++        goto free_name;
++    }
++
++    rc = ksu_hashtab_insert(db->filename_trans, new_key, trans);
++    if (rc) {
++        pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
++        goto free_name;
++    }
++
++    // Serialized entry: u32 name length + name + 4 u32s. db->len sizes the
++    // write buffer in ksu_dup_sepolicy() and 4.19 put_entry() has no bounds
++    // check, so account for the entry exactly.
++    db->len += sizeof(u32) * 5 + strlen(o);
++    return true;
++
++free_name:
++    kfree(name);
++free_key:
++    kfree(new_key);
++free_trans:
++    kfree(trans);
++    return false;
++}
++#else
+ static bool add_filename_trans(struct policydb *db, const char *s, const char *t, const char *c, const char *d,
+                                const char *o)
+ {
+@@ -629,6 +740,7 @@ free_trans:
+ out:
+     return false;
+ }
++#endif
+ 
+ static bool add_genfscon(struct policydb *db, const char *fs_name, const char *path, const char *context)
+ {
+@@ -660,14 +772,72 @@ void *ksu_kvrealloc_compat(const void *p, size_t oldsize, size_t newsize, gfp_t
+ #define ksu_kvrealloc(p, new_size, old_size) ksu_kvrealloc_compat(p, old_size, new_size, GFP_KERNEL)
+ #endif
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++// 4.19: the value-indexed arrays in struct policydb are struct flex_array
++// with a fixed total allocated at policy load time, so kvrealloc() cannot
++// grow them. Allocate a bigger array and copy element-wise instead.
++static struct flex_array *ksu_flex_array_grow(struct flex_array *old, u32 old_total, u32 new_total)
++{
++    struct flex_array *new;
++    u32 i;
++    void *elem;
++
++    new = flex_array_alloc(old->element_size, new_total, GFP_KERNEL);
++    if (!new)
++        return NULL;
++    if (flex_array_prealloc(new, 0, new_total, GFP_KERNEL)) {
++        flex_array_free(new);
++        return NULL;
++    }
++    for (i = 0; i < old_total; i++) {
++        elem = flex_array_get(old, i);
++        if (!elem)
++            continue;
++        if (flex_array_put(new, i, elem, GFP_KERNEL)) {
++            flex_array_free(new);
++            return NULL;
++        }
++    }
++    return new;
++}
++#endif
++
+ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++    struct flex_array *new_type_attr_map_array;
++    struct flex_array *new_type_val_to_struct;
++    struct flex_array *new_val_to_name_types;
++#endif
+     struct type_datum *type = symtab_search(&db->p_types, type_name);
+     if (type) {
+         pr_warn("Type %s already exists\n", type_name);
+         return true;
+     }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++    // Grow the flex_array-backed indexes before touching the symtab so a
++    // failure leaves the policydb unchanged.
++    new_type_attr_map_array = ksu_flex_array_grow(db->type_attr_map_array, db->p_types.nprim, db->p_types.nprim + 1);
++    if (!new_type_attr_map_array) {
++        pr_err("add_type: alloc type_attr_map_array failed\n");
++        return false;
++    }
++    new_type_val_to_struct = ksu_flex_array_grow(db->type_val_to_struct_array, db->p_types.nprim, db->p_types.nprim + 1);
++    if (!new_type_val_to_struct) {
++        pr_err("add_type: alloc type_val_to_struct failed\n");
++        flex_array_free(new_type_attr_map_array);
++        return false;
++    }
++    new_val_to_name_types = ksu_flex_array_grow(db->sym_val_to_name[SYM_TYPES], db->p_types.nprim, db->p_types.nprim + 1);
++    if (!new_val_to_name_types) {
++        pr_err("add_type: alloc val_to_name failed\n");
++        flex_array_free(new_type_val_to_struct);
++        flex_array_free(new_type_attr_map_array);
++        return false;
++    }
++#endif
++
+     u32 value = ++db->p_types.nprim;
+     type = (struct type_datum *)kzalloc(sizeof(struct type_datum), GFP_KERNEL);
+     if (!type) {
+@@ -690,6 +860,21 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+         return false;
+     }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++    flex_array_free(db->type_attr_map_array);
++    db->type_attr_map_array = new_type_attr_map_array;
++    struct ebitmap *type_map = flex_array_get(db->type_attr_map_array, value - 1);
++    ebitmap_init(type_map);
++    ksu_ebitmap_set_bit(type_map, value - 1, 1);
++
++    flex_array_free(db->type_val_to_struct_array);
++    db->type_val_to_struct_array = new_type_val_to_struct;
++    flex_array_put_ptr(db->type_val_to_struct_array, value - 1, type, GFP_KERNEL);
++
++    flex_array_free(db->sym_val_to_name[SYM_TYPES]);
++    db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
++    flex_array_put_ptr(db->sym_val_to_name[SYM_TYPES], value - 1, key, GFP_KERNEL);
++#else
+     struct ebitmap *new_type_attr_map_array =
+         ksu_kvrealloc(db->type_attr_map_array, value * sizeof(struct ebitmap), (value - 1) * sizeof(struct ebitmap));
+ 
+@@ -722,10 +907,11 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+ 
+     db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
+     db->sym_val_to_name[SYM_TYPES][value - 1] = key;
++#endif
+ 
+     int i;
+     for (i = 0; i < db->p_roles.nprim; ++i) {
+-        ebitmap_set_bit(&db->role_val_to_struct[i]->types, value - 1, 1);
++        ksu_ebitmap_set_bit(&db->role_val_to_struct[i]->types, value - 1, 1);
+     }
+ 
+     return true;
+@@ -739,7 +925,7 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
+         ksu_hashtab_for_each(db->p_types.table, node)
+         {
+             type = (struct type_datum *)(node->datum);
+-            if (ebitmap_set_bit(&db->permissive_map, type->value, permissive))
++            if (ksu_ebitmap_set_bit(&db->permissive_map, type->value, permissive))
+                 pr_info("Could not set bit in permissive map\n");
+         };
+     } else {
+@@ -748,7 +934,7 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
+             pr_info("type %s does not exist\n", type_name);
+             return false;
+         }
+-        if (ebitmap_set_bit(&db->permissive_map, type->value, permissive)) {
++        if (ksu_ebitmap_set_bit(&db->permissive_map, type->value, permissive)) {
+             pr_info("Could not set bit in permissive map\n");
+             return false;
+         }
+@@ -758,8 +944,13 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
+ 
+ static void add_typeattribute_raw(struct policydb *db, struct type_datum *type, struct type_datum *attr)
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 4, 0)
++    // 4.19: type_attr_map_array is flex_array-backed
++    struct ebitmap *sattr = flex_array_get(db->type_attr_map_array, type->value - 1);
++#else
+     struct ebitmap *sattr = &db->type_attr_map_array[type->value - 1];
+-    ebitmap_set_bit(sattr, attr->value - 1, 1);
++#endif
++    ksu_ebitmap_set_bit(sattr, attr->value - 1, 1);
+ 
+     struct hashtab_node *node;
+     struct constraint_node *n;
+@@ -769,8 +960,8 @@ static void add_typeattribute_raw(struct policydb *db, struct type_datum *type,
+         struct class_datum *cls = (struct class_datum *)(node->datum);
+         for (n = cls->constraints; n; n = n->next) {
+             for (e = n->expr; e; e = e->next) {
+-                if (e->expr_type == CEXPR_NAMES && ebitmap_get_bit(&e->type_names->types, attr->value - 1)) {
+-                    ebitmap_set_bit(&e->names, type->value - 1, 1);
++                if (e->expr_type == CEXPR_NAMES && ksu_ebitmap_get_bit(&e->type_names->types, attr->value - 1)) {
++                    ksu_ebitmap_set_bit(&e->names, type->value - 1, 1);
+                 }
+             }
+         }
+@@ -949,7 +1140,7 @@ bool ksu_genfscon(struct policydb *db, const char *fs_name, const char *path, co
+ 
+ void ksu_destroy_sepolicy(struct selinux_policy *pol)
+ {
+-    policydb_destroy(&pol->policydb);
++    ksu_policydb_destroy(&pol->policydb);
+     kfree(pol);
+ }
+ 
+@@ -976,7 +1167,7 @@ struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
+     fp.data = data;
+     fp.len = len;
+ 
+-    ret = policydb_write(&old_pol->policydb, &fp);
++    ret = ksu_policydb_write(&old_pol->policydb, &fp);
+     if (ret) {
+         pr_err("sepolicy: policydb_write: %d\n", ret);
+         goto out_free_data;
+@@ -1014,7 +1205,7 @@ struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
+     fp.data = data;
+     fp.len = len;
+ 
+-    ret = policydb_read(&new_pol->policydb, &fp);
++    ret = ksu_policydb_read(&new_pol->policydb, &fp);
+     if (ret) {
+         pr_err("sepolicy: policydb_read: %d\n", ret);
+         goto out_free_policydb;
+diff --git a/kernel/selinux/sepolicy.h b/kernel/selinux/sepolicy.h
+index 06498aae..f6e0031a 100644
+--- a/kernel/selinux/sepolicy.h
++++ b/kernel/selinux/sepolicy.h
+@@ -2,9 +2,25 @@
+ #define __KSU_H_SEPOLICY
+ 
+ #include <linux/types.h>
++#include <linux/version.h>
+ 
+ #include "ss/policydb.h"
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++/*
++ * 4.19: the live policy is struct selinux_ss (embedded policydb + sidtab
++ * pointer + latest_granting); there is no struct selinux_policy. Provide a
++ * stand-in with the members the module touches so the dup/destroy API and
++ * its consumers (rules.c, selinux_hide.c) keep their shape; rules.c fills
++ * it from ksu_selinux_ss_ptr.
++ */
++struct selinux_policy {
++    struct policydb policydb;
++    struct sidtab *sidtab;
++    u32 latest_granting;
++};
++#endif
++
+ struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol);
+ 
+ void ksu_destroy_sepolicy(struct selinux_policy *orig);
+diff --git a/kernel/sulog/event.c b/kernel/sulog/event.c
+index 51d6fa84..bca3d92e 100644
+--- a/kernel/sulog/event.c
++++ b/kernel/sulog/event.c
+@@ -16,6 +16,7 @@
+ 
+ #include "feature/sulog.h"
+ #include "infra/event_queue.h"
++#include "infra/kernel_syms.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "sulog/event.h"
+ 
+@@ -126,7 +127,7 @@ static __u32 ksu_sulog_copy_filename(const char __user *filename_user, char *dst
+     if (!filename_user)
+         return ksu_sulog_copy_empty_string(dst);
+ 
+-    ret = strncpy_from_user_nofault(dst, (const void __user *)untagged_addr((unsigned long)filename_user), dst_len);
++    ret = ksu_strncpy_from_unsafe_user(dst, (const void __user *)untagged_addr((unsigned long)filename_user), dst_len);
+     if (ret <= 0)
+         return ksu_sulog_copy_empty_string(dst);
+ 
+@@ -165,8 +166,8 @@ static __u32 ksu_sulog_flatten_argv(const char __user *const __user *argv_user,
+         if (IS_ERR(arg_user))
+             return ksu_sulog_copy_empty_string(dst);
+ 
+-        copied =
+-            strncpy_from_user_nofault(arg, (const void __user *)untagged_addr((unsigned long)arg_user), sizeof(arg));
++        copied = ksu_strncpy_from_unsafe_user(arg, (const void __user *)untagged_addr((unsigned long)arg_user),
++                                              sizeof(arg));
+         if (copied <= 0)
+             return ksu_sulog_copy_empty_string(dst);
+ 
+diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
+index 5f582fa3..63c0e7a7 100644
+--- a/kernel/supercall/dispatch.c
++++ b/kernel/supercall/dispatch.c
+@@ -29,6 +29,7 @@
+ #include "sulog/fd.h"
+ #include "supercall/supercall.h"
+ #include "infra/symbol_resolver.h"
++#include "infra/kernel_syms.h"
+ #include "preinit/preinit.h"
+ #include "feature/uts_spoof.h"
+ #include "extension/extension.h"
+@@ -603,7 +604,7 @@ static int do_set_init_pgrp(void __user *arg)
+     struct pid *pids[PIDTYPE_MAX] = { 0 };
+ #endif
+ 
+-    write_lock_irq(&tasklist_lock);
++    write_lock_irq(ksu_tasklist_lock);
+     struct task_struct *p = current->group_leader;
+     struct pid *init_group = task_pgrp(&init_task);
+ 
+@@ -616,12 +617,13 @@ static int do_set_init_pgrp(void __user *arg)
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+         change_pid(pids, p, PIDTYPE_PGID, init_group);
+ #else
+-        change_pid(p, PIDTYPE_PGID, init_group);
++        /* change_pid() is unexported on 4.19; use the registry. */
++        ksu_change_pid(p, PIDTYPE_PGID, init_group);
+ #endif
+     }
+ 
+ out:
+-    write_unlock_irq(&tasklist_lock);
++    write_unlock_irq(ksu_tasklist_lock);
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+     free_pids(pids);
+ #endif
+diff --git a/kernel/supercall/supercall.c b/kernel/supercall/supercall.c
+index f7d2d8c2..d3d1d556 100644
+--- a/kernel/supercall/supercall.c
++++ b/kernel/supercall/supercall.c
+@@ -3,19 +3,19 @@
+ #include <linux/fdtable.h>
+ #include <linux/file.h>
+ #include <linux/fs.h>
+-#include <linux/kprobes.h>
+ #include <linux/pid.h>
+ #include <linux/slab.h>
+ #include <linux/syscalls.h>
+-#include <linux/task_work.h>
+ #include <linux/uaccess.h>
+ #include <linux/version.h>
++#include <asm/unistd.h>
+ 
+ #include "uapi/supercall.h"
+ #include "extension/extension.h"
+ #include "supercall/internal.h"
+ #include "arch.h"
+ #include "util.h"
++#include "hook/syscall_hook.h"
+ #include "klog.h" // IWYU pragma: keep
+ 
+ #define KSU_DRIVER_PERMISSION_SU_SESSION (1UL << 0)
+@@ -24,11 +24,6 @@ struct ksu_driver_context {
+     unsigned long permissions;
+ };
+ 
+-struct ksu_install_fd_tw {
+-    struct callback_head cb;
+-    int __user *outp;
+-};
+-
+ static int anon_ksu_release(struct inode *inode, struct file *filp)
+ {
+     kfree(filp->private_data);
+@@ -100,67 +95,49 @@ bool ksu_is_su_session_fd(const struct file *filp)
+     return context && (context->permissions & KSU_DRIVER_PERMISSION_SU_SESSION);
+ }
+ 
+-static void ksu_install_fd_tw_func(struct callback_head *cb)
+-{
+-    struct ksu_install_fd_tw *tw = container_of(cb, struct ksu_install_fd_tw, cb);
+-    int fd = ksu_install_fd();
+-
+-    pr_info("[%d] install ksu fd: %d\n", current->pid, fd);
+-    if (copy_to_user(tw->outp, &fd, sizeof(fd))) {
+-        pr_err("install ksu fd reply err\n");
+-        ksu_close_fd(fd);
+-    }
+-
+-    kfree(tw);
+-}
++// The target kernel has CONFIG_KPROBES off, so the reboot fd-install supercall
++// is a direct __NR_reboot syscall table hook instead of a kprobe. The handler
++// runs in syscall context, so fd_install() is legal here directly — no
++// task_work detour needed.
++static syscall_fn_t orig_reboot;
+ 
+-static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
++static long ksu_reboot_hook(const struct pt_regs *regs)
+ {
+-    struct pt_regs *real_regs = PT_REAL_REGS(regs);
+-    int magic1 = (int)PT_REGS_SYSCALL_PARM1(real_regs);
+-    int magic2 = (int)PT_REGS_PARM2(real_regs);
+-
+-    if (magic1 == KSU_INSTALL_MAGIC1 && magic2 == KSU_INSTALL_MAGIC2) {
+-        struct ksu_install_fd_tw *tw;
+-        unsigned long arg4 = (unsigned long)PT_REGS_SYSCALL_PARM4(real_regs);
+-
+-        tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+-        if (!tw)
+-            return 0;
+-
+-        tw->outp = (int __user *)arg4;
+-        tw->cb.func = ksu_install_fd_tw_func;
+-
+-        if (task_work_add(current, &tw->cb, TWA_RESUME)) {
+-            kfree(tw);
+-            pr_warn("install fd add task_work failed\n");
++    if ((int)PT_REGS_SYSCALL_PARM1(regs) == (int)KSU_INSTALL_MAGIC1 &&
++        (int)PT_REGS_PARM2(regs) == (int)KSU_INSTALL_MAGIC2) {
++        int fd = ksu_install_fd();
++        int __user *outp = (int __user *)PT_REGS_SYSCALL_PARM4(regs);
++
++        pr_info("[%d] install ksu fd: %d\n", current->pid, fd);
++        if (copy_to_user(outp, &fd, sizeof(fd))) {
++            pr_err("install ksu fd reply err\n");
++            if (fd >= 0)
++                ksu_close_fd(fd);
+         }
++        return 0;
+     }
+ 
+-    return 0;
++    return orig_reboot(regs);
+ }
+ 
+-static struct kprobe reboot_kp = {
+-    .symbol_name = REBOOT_SYMBOL,
+-    .pre_handler = reboot_handler_pre,
+-};
+-
+ void __init ksu_supercalls_init(void)
+ {
+-    int rc;
+-
+     ksu_supercall_dump_commands();
+ 
+-    rc = register_kprobe(&reboot_kp);
+-    if (rc) {
+-        pr_err("reboot kprobe failed: %d\n", rc);
+-    } else {
+-        pr_info("reboot kprobe registered successfully\n");
++    if (!ksu_syscall_table) {
++        pr_err("reboot hook skipped: syscall table unavailable\n");
++        return;
+     }
++
++    ksu_syscall_table_hook(__NR_reboot, ksu_reboot_hook, &orig_reboot);
++    pr_info("reboot syscall hook installed\n");
+ }
+ 
+ void __exit ksu_supercalls_exit(void)
+ {
+-    unregister_kprobe(&reboot_kp);
++    // ksu_syscall_hook_exit() (reached via ksu_syscall_hook_manager_exit())
++    // restores every hooked entry first; this unhook is a harmless no-op if
++    // it already ran.
++    ksu_syscall_table_unhook(__NR_reboot);
+     ksu_supercall_cleanup_state();
+ }

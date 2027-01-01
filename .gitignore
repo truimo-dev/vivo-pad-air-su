@@ -1,0 +1,4 @@
+build/
+android-ndk*/
+*.zip
+__pycache__/

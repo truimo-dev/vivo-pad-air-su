@@ -1,0 +1,58 @@
+name: build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  module:
+    name: kernelsu.ko (vivo Pad Air / 4.19.152-perf+)
+    runs-on: ubuntu-latest
+    # 22.04 for gcc-11 cross builds; newer gcc versions are increasingly
+    # unhappy with 4.19-era kernel code.
+    container: ubuntu:22.04
+    steps:
+      - name: Install cross toolchain
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu bc bison flex libssl-dev \
+            git curl ca-certificates file kmod cpio
+      - uses: actions/checkout@v4
+      - name: Build kernelsu.ko
+        run: bash scripts/build-module.sh
+      - name: Show module info
+        run: modinfo build/kernelsu.ko || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernelsu-ko
+          path: build/kernelsu.ko
+          if-no-files-found: error
+
+  ksud:
+    name: ksud (aarch64-linux-android)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            libclang-dev unzip
+          rustup target add aarch64-linux-android
+      - name: Fetch NDK r27c
+        run: |
+          curl -fsSL -o /tmp/ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q /tmp/ndk.zip -d "$GITHUB_WORKSPACE"
+          echo "ANDROID_NDK_HOME=$GITHUB_WORKSPACE/android-ndk-r27c" >> "$GITHUB_ENV"
+      - name: Build ksud
+        run: bash scripts/build-ksud.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ksud-aarch64-linux-android
+          path: build/ksud
+          if-no-files-found: error
