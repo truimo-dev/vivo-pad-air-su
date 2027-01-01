@@ -55,10 +55,15 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..106e7640 100644
+index 5941f2dc..f02d4e2e 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
-@@ -4,8 +4,12 @@
+@@ -1,11 +1,17 @@
+ #include <linux/export.h>
+ #include <linux/fs.h>
+ #include <linux/kobject.h>
++#include <linux/kthread.h>
++#include <linux/completion.h>
  #include <linux/module.h>
  #include <linux/rcupdate.h>
  #include <linux/sched.h>
@@ -71,7 +76,7 @@ index 5941f2dc..106e7640 100644
  
  #include "policy/allowlist.h"
  #include "policy/app_profile.h"
-@@ -31,6 +35,7 @@
+@@ -31,6 +37,7 @@
  #include "feature/shell_su_adb_only.h"
  #include "feature/module_blacklist.h"
  #include "infra/symbol_resolver.h"
@@ -79,7 +84,7 @@ index 5941f2dc..106e7640 100644
  #include "preinit/preinit.h"
  #include "extension/extension.h"
  
-@@ -101,10 +106,59 @@ module_param(spoof_release, charp, 0);
+@@ -101,9 +108,103 @@ module_param(spoof_release, charp, 0);
  static char *spoof_version = NULL;
  module_param(spoof_version, charp, 0);
  
@@ -124,10 +129,55 @@ index 5941f2dc..106e7640 100644
 +        msleep(1500);
 +}
 +
++static int ksu_selinux_repair_ret;
++static struct completion ksu_selinux_repair_done;
++
++static int ksu_selinux_repair_thread(void *unused)
++{
++    ksu_selinux_repair_ret = ksu_selinux_state_repair();
++    complete(&ksu_selinux_repair_done);
++    return 0;
++}
++
++/*
++ * ksu_selinux_state_repair() writes through ksu_patch_text(), which
++ * parks every online CPU in stop_machine while the containing 2MB
++ * section is remapped.  Run it in a dedicated kernel thread with a
++ * bounded wait instead of calling it inline from module init: a wedged
++ * repair must not leave the module (and the loader task) stuck in the
++ * COMING state with no diagnostics - on timeout, init proceeds with
++ * SELinux left permissive, which keeps the device usable over adb.
++ */
++static bool ksu_run_selinux_state_repair(void)
++{
++    struct task_struct *task;
++
++    init_completion(&ksu_selinux_repair_done);
++    ksu_selinux_repair_ret = -ETIMEDOUT;
++
++    task = kthread_run(ksu_selinux_repair_thread, NULL, "ksu_selrepair");
++    if (IS_ERR(task)) {
++        pr_err("failed to start selinux_state repair thread: %ld\n", PTR_ERR(task));
++        return false;
++    }
++
++    if (!wait_for_completion_timeout(&ksu_selinux_repair_done, msecs_to_jiffies(15000))) {
++        pr_err("selinux_state repair timed out; leaving SELinux permissive\n");
++        return false;
++    }
++
++    if (ksu_selinux_repair_ret) {
++        pr_err("selinux_state repair failed: %d\n", ksu_selinux_repair_ret);
++        return false;
++    }
++    return true;
++}
++
  int __init kernelsu_init(void)
  {
      int ret;
- 
++    bool selinux_repaired = false;
++
 +    ksu_trace_step("init-entry");
 +
 +    /* First: give unprivileged shells a live progress channel.  kmsg is
@@ -135,11 +185,10 @@ index 5941f2dc..106e7640 100644
 +     * hang locator that survives a loader-induced hard reset. */
 +    proc_create("ksu_progress", 0444, NULL, &ksu_prog_fops);
 +    ksu_trace_step("proc-channel-up");
-+
+ 
      pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
-     // If the kernel has the hardening patch, X86_FEATURE_INDIRECT_SAFE must be set
-@@ -149,7 +203,27 @@ int __init kernelsu_init(void)
+@@ -149,7 +250,27 @@ int __init kernelsu_init(void)
  
      pr_info("initializing symbol resolver\n");
      ksu_init_symbol_resolver();
@@ -160,14 +209,14 @@ index 5941f2dc..106e7640 100644
 +         * policydb before anything runs under enforcing.
 +         */
 +        ksu_trace_step("selinux-state-repair");
-+        ksu_selinux_state_repair();
++        selinux_repaired = ksu_run_selinux_state_repair();
 +    }
  
 +    ksu_trace_step("selinux-inode-init");
      ret = ksu_selinux_inode_init();
      if (ret) {
          put_cred(ksu_cred);
-@@ -161,51 +235,89 @@ int __init kernelsu_init(void)
+@@ -161,54 +282,101 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -253,11 +302,25 @@ index 5941f2dc..106e7640 100644
 +         * Kit parity: re-enforce at the end of late-load init; the loader
 +         * dropped SELinux to permissive to get us in.  ksu-setup.sh's
 +         * keep_enforcing restore becomes a no-op afterwards.
++         *
++         * With the state unrepaired, policycap[3] (ALWAYSNETWORK) is
++         * still set and enforcing would drop every packet (no peer
++         * label on this device); stay permissive instead and keep the
++         * device reachable over adb until the next reboot.
 +         */
          if (!getenforce()) {
-             pr_info("Permissive SELinux, enforcing\n");
-             setenforce(true);
-@@ -225,16 +337,27 @@ int __init kernelsu_init(void)
+-            pr_info("Permissive SELinux, enforcing\n");
+-            setenforce(true);
++            if (selinux_repaired) {
++                pr_info("Permissive SELinux, enforcing\n");
++                setenforce(true);
++            } else {
++                pr_err("selinux_state unrepaired; staying permissive\n");
++            }
+         }
+ 
+     } else {
+@@ -225,16 +393,27 @@ int __init kernelsu_init(void)
          ksu_file_wrapper_init();
      }
  
@@ -285,7 +348,7 @@ index 5941f2dc..106e7640 100644
      // Phase 1: Stop all hooks first to prevent new callbacks
      ksu_syscall_hook_manager_exit();
  
-@@ -249,7 +372,9 @@ void __exit kernelsu_exit(void)
+@@ -249,7 +428,9 @@ void __exit kernelsu_exit(void)
      synchronize_rcu();
  
      // Phase 2: Now safe to release data structures
@@ -295,7 +358,7 @@ index 5941f2dc..106e7640 100644
  
      ksu_throne_tracker_exit();
  
-@@ -278,9 +403,13 @@ module_exit(kernelsu_exit);
+@@ -278,9 +459,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
@@ -1335,10 +1398,10 @@ index 384cda3d..77de24f5 100644
  
      if (ns) {
 diff --git a/kernel/hook/arm64/patch_memory.c b/kernel/hook/arm64/patch_memory.c
-index fdbb5dea..aee2c801 100644
+index fdbb5dea..74d05a60 100644
 --- a/kernel/hook/arm64/patch_memory.c
 +++ b/kernel/hook/arm64/patch_memory.c
-@@ -8,73 +8,44 @@
+@@ -8,73 +8,47 @@
  #include "../patch_memory.h"
  #include "klog.h" // IWYU pragma: keep
  #include "linux/cpumask.h"
@@ -1434,8 +1497,11 @@ index fdbb5dea..aee2c801 100644
 + *  - inside .rodata: try a direct probe write first (also covers
 + *    kernels built without STRICT_KERNEL_RWX); on -EFAULT, flip the
 + *    containing 2MB section to PAGE_KERNEL, write, flip back to
-+ *    PAGE_KERNEL_RO. Sections straddling __end_rodata are rejected so
-+ *    the restore never makes non-rodata image pages read-only.
++ *    PAGE_KERNEL_RO. mark_rodata_ro() maps [__start_rodata,
++ *    __init_begin) read-only as whole 2MB sections and __init_begin
++ *    is 2MB-aligned, so any section fully below the rounded
++ *    __end_rodata bound is safe to flip and restore; __init_begin
++ *    itself is name-stripped from this kernel's kallsyms.
 + *  - elsewhere (.data etc.): direct probe write only.
 + *  - .text is never remapped: the text segment allows contiguous hints,
 + *    and live updates of PTE_CONT entries are rejected by
@@ -1444,9 +1510,21 @@ index fdbb5dea..aee2c801 100644
  
  // This function appears in 5.14:
  // https://github.com/torvalds/linux/commit/fade9c2c6ee2baea7df8e6059b3f143c681e5ce4#diff-fc9ef24572e183c6c049b5ae8029762159787f8669d909452bdf40db748f94a7L52
-@@ -104,50 +75,49 @@ struct patch_text_info {
+@@ -103,51 +77,75 @@ struct patch_text_info {
+     int flags;
  };
  
++/*
++ * Prologue of update_mapping_prot() on the device build
++ * (sub sp, sp, #0x30; stp x29, x30, [sp, #0x10]), read from the
++ * running-kernel dump. update_mapping_prot is resolved at runtime
++ * through the symbol registry; a mis-resolved pointer called with
++ * every other CPU parked in the stop_machine loop would hang the box
++ * unrecoverably, so the first two instruction words are verified
++ * before any call and a mismatch becomes a clean -EPERM.
++ */
++static const u32 ksu_ump_sig[2] = { 0xd100c3ff, 0xa9017bfd };
++
  // Implementation of arbitrary kernel address modification.
 -// We could certainly modify the PTE of the target address to make it writable,
 -// but this would violate the protection mechanisms of some vendor components
@@ -1471,7 +1549,8 @@ index fdbb5dea..aee2c801 100644
 -    unsigned long p = (unsigned long)dst;
 +    unsigned long va = (unsigned long)dst;
 +    unsigned long sec_size = 1UL << PMD_SHIFT;
-+    unsigned long sec_va, sec_pa;
++    unsigned long sec_va, sec_pa, ro_end;
++    u32 sig[2];
      int ret;
  
 -    int phy_err;
@@ -1501,7 +1580,15 @@ index fdbb5dea..aee2c801 100644
 +        return ret;
 +
 +    sec_va = va & ~(sec_size - 1);
-+    if (sec_va < ksu___start_rodata || sec_va + sec_size > ksu___end_rodata)
++    /* vivo links .bss.rtic (struct selinux_state) into the tail of the
++     * RO-mapped span, past __end_rodata but still below the 2MB-aligned
++     * __init_begin. __init_begin is name-stripped from kallsyms, so use
++     * the rounded-up __end_rodata as a conservative stand-in: every
++     * section below it was made read-only by mark_rodata_ro() as a whole
++     * section, and restoring PAGE_KERNEL_RO only returns the permission
++     * the kernel itself set at boot. */
++    ro_end = (ksu___end_rodata + sec_size - 1) & ~(sec_size - 1);
++    if (sec_va < ksu___start_rodata || sec_va + sec_size > ro_end)
 +        return -EPERM;
 +
 +    /* The pmd-level update needs a section-aligned physical address;
@@ -1509,6 +1596,11 @@ index fdbb5dea..aee2c801 100644
 +     * placement), but verify instead of assuming. */
 +    sec_pa = sec_va - kimage_voffset;
 +    if (sec_pa & (sec_size - 1))
++        return -EPERM;
++
++    /* Signature check (see ksu_ump_sig above) before parking all CPUs. */
++    if (probe_kernel_read(sig, (const void *)ksu_update_mapping_prot, sizeof(sig)) ||
++        sig[0] != ksu_ump_sig[0] || sig[1] != ksu_ump_sig[1])
 +        return -EPERM;
 +
 +    ksu_update_mapping_prot(sec_pa, sec_va, sec_size, PAGE_KERNEL);
@@ -3222,14 +3314,17 @@ index fe4cfd6b..cab49277 100644
      kvfree(payload);
  
 diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
-index e5dcc4d3..3d09b08b 100644
+index e5dcc4d3..9de4189f 100644
 --- a/kernel/selinux/selinux.c
 +++ b/kernel/selinux/selinux.c
-@@ -5,6 +5,11 @@
+@@ -5,6 +5,14 @@
  #include "linux/version.h"
  #include "klog.h" // IWYU pragma: keep
  #include "ksu.h"
 +#include "infra/kernel_syms.h"
++#include "hook/patch_memory.h" // ksu_patch_text: selinux_state lives in the RO-mapped rtic span
++#include <linux/kernel.h>      // BUILD_BUG_ON
++#include <linux/stddef.h>      // offsetof
 +#include <security.h>
 +#include "linux/rcupdate.h"
 +#include "ss/services.h" // struct selinux_ss: the policydb behind selinux_state
@@ -3237,13 +3332,21 @@ index e5dcc4d3..3d09b08b 100644
  
  /*
   * Cached SID values for frequently checked contexts.
-@@ -72,25 +77,78 @@ void setup_ksu_cred(void)
+@@ -72,25 +80,114 @@ void setup_ksu_cred(void)
  void setenforce(bool enforce)
  {
  #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
 -    selinux_state.enforcing = enforce;
-+    // vivo does not export selinux_state; use the registry pointer
-+    ksu_selinux_state_ptr->enforcing = enforce;
++    u8 v = !!enforce;
++    int ret;
++
++    /* vivo does not export selinux_state; the registry pointer is the
++     * only handle. The whole struct sits in the RO-mapped rtic span
++     * (a plain store to it oopsed on-device in run 17), so even the
++     * one-byte enforcing write must go through the section remap. */
++    ret = ksu_patch_text(&ksu_selinux_state_ptr->enforcing, &v, sizeof(v), 0);
++    if (ret)
++        pr_err("setenforce(%u) failed: %d\n", v, ret);
  #endif
  }
  
@@ -3284,17 +3387,36 @@ index e5dcc4d3..3d09b08b 100644
 + * corruption is invisible from userspace.  Re-deriving the runtime copy
 + * from the policydb is exactly what security_load_policycaps() does at
 + * policy load.
++ *
++ * vivo links .bss.rtic (this struct) into the rodata output section, so
++ * the whole struct is mapped read-only at runtime: every repair store
++ * must go through ksu_patch_text()'s section remap, and a plain store
++ * oopsed on-device in run 17.  enforcing (byte 1) is deliberately left
++ * alone; the caller decides whether to re-enforce via setenforce().
++ * Returns 0 on success, negative errno otherwise.
 + */
-+void ksu_selinux_state_repair(void)
++int ksu_selinux_state_repair(void)
 +{
 +    struct selinux_state *state = ksu_selinux_state_ptr;
 +    struct policydb *db;
 +    unsigned int i;
++    u8 buf[10];
++    int ret;
 +
-+    if (!state || !state->ss) {
-+        pr_warn("selinux_state unavailable, cannot repair it\n");
-+        return;
-+    }
++    /* CONFIG_SECURITY_SELINUX_DEVELOP layout: checkreqprot@2,
++     * initialized@3, policycap[0..5]@4..9, route@0xa, getneigh@0xb.
++     * These compile-time assertions pin the layout the 10-byte patch
++     * below depends on. */
++    BUILD_BUG_ON(offsetof(struct selinux_state, checkreqprot) != 2);
++    BUILD_BUG_ON(offsetof(struct selinux_state, android_netlink_getneigh) != 0xb);
++
++    if (!state || !state->ss)
++        return -ENODEV;
++
++    pr_info("pre-repair selinux_state: enforcing=%u checkreqprot=%u initialized=%u caps=%u%u%u%u%u%u\n",
++            state->enforcing, state->checkreqprot, state->initialized,
++            state->policycap[0], state->policycap[1], state->policycap[2],
++            state->policycap[3], state->policycap[4], state->policycap[5]);
 +
 +    rcu_read_lock();
 +    db = &rcu_dereference(state->ss)->policydb;
@@ -3302,32 +3424,41 @@ index e5dcc4d3..3d09b08b 100644
 +     * kallsyms-resolved registry pointer, not the symbol import (an
 +     * unresolved import fails the whole insmod with ENOENT). */
 +    for (i = 0; i < ARRAY_SIZE(state->policycap); i++)
-+        state->policycap[i] = ksu_ebitmap_get_bit(&db->policycaps, i);
-+    state->android_netlink_route = !!db->android_netlink_route;
-+    state->android_netlink_getneigh = !!db->android_netlink_getneigh;
++        buf[2 + i] = !!ksu_ebitmap_get_bit(&db->policycaps, i);
++    buf[8] = !!db->android_netlink_route;
++    buf[9] = !!db->android_netlink_getneigh;
 +    rcu_read_unlock();
 +
-+    state->checkreqprot = false;
-+    state->initialized = true;
++    buf[0] = false; /* checkreqprot */
++    buf[1] = true;  /* initialized */
 +
-+    pr_info("selinux_state repaired: checkreqprot=%u initialized=%u caps=%u%u%u%u%u%u\n",
++    /* One 10-byte patch covering offsets 2..0xb: checkreqprot,
++     * initialized, policycap[0..5], netlink route/getneigh.  Same VA
++     * and permission-only remap, so no cache flush flags. */
++    ret = ksu_patch_text((u8 *)state + offsetof(struct selinux_state, checkreqprot), buf, sizeof(buf), 0);
++    if (ret)
++        return ret;
++
++    pr_info("selinux_state repaired: checkreqprot=%u initialized=%u caps=%u%u%u%u%u%u route=%u getneigh=%u\n",
 +            state->checkreqprot, state->initialized, state->policycap[0],
 +            state->policycap[1], state->policycap[2], state->policycap[3],
-+            state->policycap[4], state->policycap[5]);
++            state->policycap[4], state->policycap[5],
++            state->android_netlink_route, state->android_netlink_getneigh);
++    return 0;
 +}
 +
  #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0)
  struct lsm_context {
      char *context;
 diff --git a/kernel/selinux/selinux.h b/kernel/selinux/selinux.h
-index 3aa6a3f7..7eb9f1d2 100644
+index 3aa6a3f7..e6d5d4e8 100644
 --- a/kernel/selinux/selinux.h
 +++ b/kernel/selinux/selinux.h
 @@ -20,6 +20,8 @@ void setenforce(bool);
  
  bool getenforce();
  
-+void ksu_selinux_state_repair(void);
++int ksu_selinux_state_repair(void);
 +
  void cache_sid(void);
  
