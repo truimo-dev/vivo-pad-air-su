@@ -55,18 +55,21 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..7855fd2a 100644
+index 5941f2dc..7f015b45 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
-@@ -4,6 +4,7 @@
+@@ -4,8 +4,10 @@
  #include <linux/module.h>
  #include <linux/rcupdate.h>
  #include <linux/sched.h>
 +#include <linux/version.h>
  #include <linux/workqueue.h>
  #include <linux/moduleparam.h>
++#include <linux/delay.h>
  
-@@ -31,6 +32,7 @@
+ #include "policy/allowlist.h"
+ #include "policy/app_profile.h"
+@@ -31,6 +33,7 @@
  #include "feature/shell_su_adb_only.h"
  #include "feature/module_blacklist.h"
  #include "infra/symbol_resolver.h"
@@ -74,10 +77,34 @@ index 5941f2dc..7855fd2a 100644
  #include "preinit/preinit.h"
  #include "extension/extension.h"
  
-@@ -149,6 +151,13 @@ int __init kernelsu_init(void)
+@@ -101,6 +104,22 @@ module_param(spoof_release, charp, 0);
+ static char *spoof_version = NULL;
+ module_param(spoof_version, charp, 0);
+ 
++static bool init_trace = false;
++module_param(init_trace, bool, 0);
++
++/*
++ * Init breadcrumb: prints before every major step; with init_trace=1 it
++ * also sleeps long enough that a host-side dmesg poller samples between
++ * steps, so a hard hang (this kernel has no pstore) is pinpointed by the
++ * last line that reached kmsg.
++ */
++static void ksu_trace_step(const char *step)
++{
++    pr_info("ksu init: %s\n", step);
++    if (init_trace)
++        msleep(600);
++}
++
+ int __init kernelsu_init(void)
+ {
+     int ret;
+@@ -149,7 +168,16 @@ int __init kernelsu_init(void)
  
      pr_info("initializing symbol resolver\n");
      ksu_init_symbol_resolver();
++    ksu_trace_step("kernel-syms-init");
 +    ret = ksu_kernel_syms_init();
 +    if (ret) {
 +        pr_err("kernel symbol registry init failed: %d\n", ret);
@@ -86,9 +113,96 @@ index 5941f2dc..7855fd2a 100644
 +        return ret;
 +    }
  
++    ksu_trace_step("selinux-inode-init");
      ret = ksu_selinux_inode_init();
      if (ret) {
-@@ -278,9 +287,13 @@ module_exit(kernelsu_exit);
+         put_cred(ksu_cred);
+@@ -161,8 +189,10 @@ int __init kernelsu_init(void)
+         ksu_spoof_version(spoof_release, spoof_version);
+     }
+ 
++    ksu_trace_step("syscall-hook-init");
+     ksu_syscall_hook_init();
+ 
++    ksu_trace_step("hooks-and-features-init");
+     ksu_feature_init();
+     ksu_sulog_init();
+     ksu_adb_root_init();
+@@ -171,6 +201,7 @@ int __init kernelsu_init(void)
+     ksu_avc_spoof_init();
+     ksu_shell_su_adb_only_init();
+ 
++    ksu_trace_step("supercalls-app-profile-extension");
+     ksu_supercalls_init();
+     ksu_app_profile_init();
+     ksu_extension_init();
+@@ -179,37 +210,52 @@ int __init kernelsu_init(void)
+     if (ksu_late_loaded) {
+         pr_info("late load mode, skipping kprobe hooks\n");
+ 
++        ksu_trace_step("apply-kernelsu-rules");
+         apply_kernelsu_rules();
++        ksu_trace_step("cache-sid");
+         cache_sid();
++        ksu_trace_step("setup-ksu-cred");
+         setup_ksu_cred();
+ 
+         // Grant current process (ksud late-load) root
+         // with KSU SELinux domain before enforcing SELinux, so it
+         // can continue to access /data/app etc. after enforcement.
++        ksu_trace_step("escape-root-for-init");
+         escape_to_root_for_init();
+ 
++        ksu_trace_step("allowlist-init");
+         ksu_allowlist_init();
++        ksu_trace_step("allowlist-load");
+         ksu_load_allow_list();
++        ksu_trace_step("dynamic-manager-load");
+         ksu_dynamic_manager_load();
+ 
++        ksu_trace_step("manager-hooks");
+         ksu_stop_ksud_execve_hook();
+         ksu_syscall_hook_manager_init();
+ 
++        ksu_trace_step("throne-observer-wrapper");
+         ksu_throne_tracker_init();
+         ksu_observer_init();
+         ksu_file_wrapper_init();
+ 
+         ksu_boot_completed = true;
++        ksu_trace_step("track-throne");
+         track_throne(false);
+ 
++        ksu_trace_step("avc-spoof-late");
+         ksu_avc_spoof_late_init();
++        ksu_trace_step("features-forced");
+         ksu_feature_apply_forced();
+         ksu_extension_apply_forced();
+ 
+-        if (!getenforce()) {
+-            pr_info("Permissive SELinux, enforcing\n");
+-            setenforce(true);
+-        }
++        /*
++         * 4.19 vivo chain contract: the loader runs this module while
++         * permissive and ksu-setup.sh restores enforcing afterwards
++         * (keep_enforcing marker), exactly like the PA2170 kit flow.
++         * Re-enforcing here would lock the kernel-domain script child
++         * out of /data/local/tmp before it can run.
++         */
+ 
+     } else {
+         ksu_syscall_hook_manager_init();
+@@ -225,6 +271,8 @@ int __init kernelsu_init(void)
+         ksu_file_wrapper_init();
+     }
+ 
++    ksu_trace_step("init-done");
++
+ #ifdef MODULE
+ #ifndef CONFIG_KSU_DEBUG
+     kobject_del(&THIS_MODULE->mkobj.kobj);
+@@ -278,9 +326,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
@@ -2712,7 +2826,7 @@ index 1aa11cc1..050ed478 100644
  
  struct superblock_security_struct *ksu_selinux_superblock(const struct super_block *sb)
 diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
-index fe4cfd6b..d8337c21 100644
+index fe4cfd6b..cab49277 100644
 --- a/kernel/selinux/rules.c
 +++ b/kernel/selinux/rules.c
 @@ -14,6 +14,12 @@
@@ -2728,7 +2842,7 @@ index fe4cfd6b..d8337c21 100644
  
  struct selinux_policy *backup_sepolicy;
  
-@@ -33,27 +39,82 @@ static void reset_avc_cache(u32 seqno)
+@@ -33,27 +39,95 @@ static void reset_avc_cache(u32 seqno)
      avc_ss_reset(seqno);
      selnl_notify_policyload(seqno);
      selinux_status_update_policyload(seqno);
@@ -2800,6 +2914,19 @@ index fe4cfd6b..d8337c21 100644
          pr_info("SELinux permissive or disabled, apply rules!\n");
      }
  
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    /*
++     * 4.19 vivo (DPD2305B): the live-policy rewrite below hard-hangs the
++     * kernel deterministically (watchdog reset, no pstore on this build),
++     * exactly as PD1950 documented for their vivo 4.19 port. Root runs
++     * without the injected ksu domain instead: cache_sid, setup_ksu_cred
++     * and the app-profile grants all tolerate the missing domain and keep
++     * the caller's SID (PD1950-proven u:r:shell:s0 root).
++     */
++    pr_info("ksu: 4.19 vivo - skip apply_kernelsu_rules (live-policy mutation hangs)\n");
++    return;
++#endif
++
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
      mutex_lock(&selinux_state.policy_mutex);
  
@@ -2812,7 +2939,7 @@ index fe4cfd6b..d8337c21 100644
      backup_sepolicy = ksu_dup_sepolicy(old_pol);
      if (IS_ERR(backup_sepolicy)) {
          pr_err("failed to create backup sepolicy: %ld\n", PTR_ERR(backup_sepolicy));
-@@ -65,7 +126,11 @@ void apply_kernelsu_rules()
+@@ -65,7 +139,11 @@ void apply_kernelsu_rules()
              ksu_destroy_sepolicy(backup_sepolicy);
              backup_sepolicy = NULL;
          } else {
@@ -2824,7 +2951,7 @@ index fe4cfd6b..d8337c21 100644
              if (ret) {
                  pr_err("failed to load isids for backup sepolicy: %d!\n", ret);
                  kfree(backup_sepolicy->sidtab);
-@@ -85,8 +150,10 @@ void apply_kernelsu_rules()
+@@ -85,8 +163,10 @@ void apply_kernelsu_rules()
      db = &pol->policydb;
  
      pol->latest_granting = old_pol->latest_granting + 1;
@@ -2835,7 +2962,7 @@ index fe4cfd6b..d8337c21 100644
  
      ksu_type(db, KERNEL_SU_DOMAIN, "domain");
      ksu_permissive(db, KERNEL_SU_DOMAIN);
-@@ -163,13 +230,30 @@ void apply_kernelsu_rules()
+@@ -163,13 +243,30 @@ void apply_kernelsu_rules()
      ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "getpgid");
      ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "sigkill");
  
@@ -2866,7 +2993,7 @@ index fe4cfd6b..d8337c21 100644
  }
  
  #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
-@@ -446,6 +530,10 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+@@ -446,6 +543,10 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
      int ret;
      int success_cmd_count;
      u32 cmd_index;
@@ -2877,7 +3004,7 @@ index fe4cfd6b..d8337c21 100644
  
      if (!user_data || !data_len) {
          return -EINVAL;
-@@ -469,9 +557,15 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+@@ -469,9 +570,15 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
          pr_info("SELinux permissive or disabled when handle policy!\n");
      }
  
@@ -2893,7 +3020,7 @@ index fe4cfd6b..d8337c21 100644
      pol = ksu_dup_sepolicy(old_pol);
      if (IS_ERR(pol)) {
          ret = PTR_ERR(pol);
-@@ -523,6 +617,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+@@ -523,6 +630,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
      }
  
      pol->latest_granting = old_pol->latest_granting + 1;
@@ -2901,7 +3028,7 @@ index fe4cfd6b..d8337c21 100644
      if (!ksu_advance_original_types(db, &old_pol->policydb, old_pol->latest_granting, pol->latest_granting))
          pr_warn("failed to carry original type metadata, use backup lookups\n");
  
-@@ -531,13 +626,29 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+@@ -531,13 +639,29 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
      ksu_destroy_sepolicy(old_pol);
  
      reset_avc_cache(pol->latest_granting);
