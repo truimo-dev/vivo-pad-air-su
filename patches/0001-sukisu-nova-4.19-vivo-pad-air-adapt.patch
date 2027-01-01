@@ -1350,7 +1350,7 @@ index 96eb6bc5..b1d2f69a 100644
          ksu_mark_task(task, mark);
          ret = 0;
 diff --git a/kernel/include/util.h b/kernel/include/util.h
-index f49c2860..87f64a36 100644
+index f49c2860..aca2a714 100644
 --- a/kernel/include/util.h
 +++ b/kernel/include/util.h
 @@ -10,9 +10,12 @@
@@ -1397,7 +1397,7 @@ index f49c2860..87f64a36 100644
 +                PT_REGS_PARM3(&__ksu_regs) = (unsigned long)(c);                                                       \
 +                PT_REGS_SYSCALL_PARM4(&__ksu_regs) = (unsigned long)(d);                                               \
 +                PT_REGS_PARM5(&__ksu_regs) = (unsigned long)(e);                                                       \
-+                PT_REGS_SYSCALL_PARM6(&__ksu_regs) = (unsigned long)(f);                                               \
++                PT_REGS_PARM6(&__ksu_regs) = (unsigned long)(f);                                               \
 +                __ksu_ret = __ksu_fn(&__ksu_regs);                                                                     \
 +            }                                                                                                          \
 +        }                                                                                                              \
