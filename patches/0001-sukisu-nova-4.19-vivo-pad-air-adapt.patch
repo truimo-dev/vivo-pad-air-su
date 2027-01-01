@@ -1398,10 +1398,10 @@ index 384cda3d..77de24f5 100644
  
      if (ns) {
 diff --git a/kernel/hook/arm64/patch_memory.c b/kernel/hook/arm64/patch_memory.c
-index fdbb5dea..74d05a60 100644
+index fdbb5dea..9ef37170 100644
 --- a/kernel/hook/arm64/patch_memory.c
 +++ b/kernel/hook/arm64/patch_memory.c
-@@ -8,73 +8,47 @@
+@@ -8,73 +8,67 @@
  #include "../patch_memory.h"
  #include "klog.h" // IWYU pragma: keep
  #include "linux/cpumask.h"
@@ -1478,52 +1478,112 @@ index fdbb5dea..74d05a60 100644
 -    return 0;
 -}
 +/*
-+ * vivo 4.19 (kona) target: init_mm, swapper_pg_dir and the fixmap
-+ * setters are name-stripped from kallsyms and unexported, so neither a
-+ * page-table walk nor the FIX_TEXT_POKE fixmap can be used here.
++ * vivo 4.19 (kona) target: the kernel's live remap primitive
++ * update_mapping_prot() is hardened on this build - the shipped image
++ * hardcodes PAGE_KERNEL_RO as the new prot and never reads the
++ * caller's prot argument (running-kernel disassembly at
++ * update_mapping_prot+0x40: mov x4, #0x793; movk x4, #0x60, lsl #48),
++ * so an RW flip through it is silently converted back into RO; the
++ * run-18 on-device test failed with exactly that signature.
 + *
-+ * Instead we use the kernel's own live remap primitive,
-+ * update_mapping_prot() (kallsyms-named, unexported, resolved through
-+ * the symbol registry): it rewrites existing entries in init_mm.pgd and
-+ * broadcasts a TLB flush, and is exactly what mark_rodata_ro() uses at
-+ * boot. On this kernel the rodata segment is mapped without contiguous
-+ * hints (map_kernel(), NO_CONT_MAPPINGS), so permission-only updates
-+ * are allowed by pgattr_change_is_safe(); the rodata interior is
-+ * section-mapped, so the remap must be done on full 2MB section
-+ * granularity (a partial update of a section-mapped pmd would hit
-+ * BUG_ON(pmd_sect) in alloc_init_cont_pte()).
++ * Instead we flip the section permission ourselves by walking the live
++ * page tables (VA39, PGTABLE_LEVELS=3, so the image mapping is served
++ * by the head.S-built tables):
++ *
++ *   pgd_pa = TTBR1_EL1 & 0x0000fffffffff000        (swapper_pg_dir)
++ *   pgd_va = pgd_pa + kimage_voffset                 (image .bss, RW)
++ *   entry  = pgd_va[pgd_index(sec_va)]              (table descriptor)
++ *   pmd_pa = entry & 0x0000fffffffff000             (the L1 table)
++ *   pmd_va = pmd_pa + kimage_voffset, or pmd_pa + PAGE_OFFSET -
++ *            memstart_addr through the linear map if the image VA
++ *            does not validate (both globals are EXPORT_SYMBOL'd)
++ *   old    = pmd_va[pmd_index(sec_va)]              (section descriptor,
++ *            output address validated against sec_pa before any write)
++ *   new    = old & ~PTE_RDONLY                       (clear AP[2], the
++ *            exact inverse of what mark_rodata_ro() set at boot)
++ *
++ * then write new, invalidate the section's TLB entries, probe write the
++ * patch bytes, restore old, invalidate again. swapper_pg_dir and the
++ * L1 table are head.S-placed image .bss past __init_begin, so neither
++ * mark_rodata_ro() (which protects [__start_rodata, __init_begin)) nor
++ * mark_linear_text_alias_ro() ([_text, __init_begin)) makes them
++ * read-only, and both mappings of the L1 table stay writable.
++ *
++ * The rodata interior is section-mapped (live pmd read on this device:
++ * 0x00600000a2400791 = sec_pa | mk_sect_prot(PAGE_KERNEL_RO) |
++ * PMD_TYPE_SECT), so the flip is on full 2MB section granularity.
++ * mark_rodata_ro() maps [__start_rodata, __init_begin) read-only as
++ * whole 2MB sections and __init_begin is 2MB-aligned, so any section
++ * fully below the rounded __end_rodata bound is safe to flip and
++ * restore; __init_begin itself is name-stripped from this kernel's
++ * kallsyms.
 + *
 + * Strategy per target:
 + *  - inside .rodata: try a direct probe write first (also covers
-+ *    kernels built without STRICT_KERNEL_RWX); on -EFAULT, flip the
-+ *    containing 2MB section to PAGE_KERNEL, write, flip back to
-+ *    PAGE_KERNEL_RO. mark_rodata_ro() maps [__start_rodata,
-+ *    __init_begin) read-only as whole 2MB sections and __init_begin
-+ *    is 2MB-aligned, so any section fully below the rounded
-+ *    __end_rodata bound is safe to flip and restore; __init_begin
-+ *    itself is name-stripped from this kernel's kallsyms.
++ *    kernels built without STRICT_KERNEL_RWX); on -EFAULT, do the
++ *    pmd flip dance above.
 + *  - elsewhere (.data etc.): direct probe write only.
-+ *  - .text is never remapped: the text segment allows contiguous hints,
-+ *    and live updates of PTE_CONT entries are rejected by
-+ *    pgattr_change_is_safe() (BUG_ON). No current caller patches text.
++ *  - .text is never remapped: no current caller patches text, and the
++ *    text segment allows contiguous hints, so flipping a text section
++ *    would touch PTE_CONT entries the kernel rejects live updates of.
 + */
  
  // This function appears in 5.14:
  // https://github.com/torvalds/linux/commit/fade9c2c6ee2baea7df8e6059b3f143c681e5ce4#diff-fc9ef24572e183c6c049b5ae8029762159787f8669d909452bdf40db748f94a7L52
-@@ -103,51 +77,75 @@ struct patch_text_info {
+@@ -101,68 +95,188 @@ struct patch_text_info {
+     size_t len;
+     atomic_t cpu_count;
      int flags;
++    /* Diagnostics filled in by the master CPU under stop_machine and
++     * reported by ksu_patch_text() once the machine is restarted. */
++    int stage;
++    unsigned long sec_va;
++    unsigned long sec_pa;
++    u64 pgd_entry;
++    u64 pmd_old;
++};
++
++/* Where a patch attempt gave up, reported through ->stage. */
++enum {
++    KSU_PTI_RANGE = 1,    /* target outside the rodata bounds */
++    KSU_PTI_SECTION,      /* section bounds or alignment check failed */
++    KSU_PTI_PGD_READ,     /* swapper pgd entry unreadable */
++    KSU_PTI_PGD_TYPE,     /* pgd entry is not a table descriptor */
++    KSU_PTI_PMD_READ,     /* pmd entry unreadable through both mappings */
++    KSU_PTI_PMD_VALIDATE, /* pmd is not the expected section descriptor */
++    KSU_PTI_PMD_WRITE,    /* clearing PTE_RDONLY failed */
++    KSU_PTI_PMD_RESTORE,  /* restoring the RO descriptor failed */
  };
  
 +/*
-+ * Prologue of update_mapping_prot() on the device build
-+ * (sub sp, sp, #0x30; stp x29, x30, [sp, #0x10]), read from the
-+ * running-kernel dump. update_mapping_prot is resolved at runtime
-+ * through the symbol registry; a mis-resolved pointer called with
-+ * every other CPU parked in the stop_machine loop would hang the box
-+ * unrecoverably, so the first two instruction words are verified
-+ * before any call and a mismatch becomes a clean -EPERM.
++ * Descriptor address masks for 4K pages: table descriptors carry the
++ * next-level table address in bits[47:12], L1 section descriptors
++ * carry the section base in bits[47:21].
 + */
-+static const u32 ksu_ump_sig[2] = { 0xd100c3ff, 0xa9017bfd };
++#define KSU_TBL_ADDR_MASK 0x0000fffffffff000UL
++#define KSU_SECT_ADDR_MASK 0x0000ffffffe00000UL
++
++/*
++ * Invalidate the TLB entries covering [sec_va, sec_va + sec_size) on
++ * all CPUs - the same sequence the kernel's flush_tlb_kernel_range()
++ * uses for a range below MAX_TLB_RANGE (dsb ishst; one tlbi vaae1is
++ * per 4K page with the __TLBI_VADDR(va, 0) encoding; dsb ish; isb).
++ * Inlined here because asm/tlbflush.h only compiles when
++ * asm/alternative.h and asm/cpufeature.h are pulled in first.
++ */
++static void ksu_flush_section_tlb(unsigned long sec_va, unsigned long sec_size)
++{
++    unsigned long addr, start, end;
++
++    start = (sec_va >> 12) << 2;
++    end = ((sec_va + sec_size) >> 12) << 2;
++
++    dsb(ishst);
++    for (addr = start; addr < end; addr++)
++        asm volatile("tlbi vaae1is, %0" : : "r"(addr));
++    dsb(ish);
++    isb();
++}
 +
  // Implementation of arbitrary kernel address modification.
 -// We could certainly modify the PTE of the target address to make it writable,
@@ -1544,13 +1604,15 @@ index fdbb5dea..74d05a60 100644
 -// ^1: https://github.com/NothingOSS/android_kernel_device_modules_6.1_nothing_mt6878/blob/957dac185efe46cbf6336b0fff9516d84c8cd78f/drivers/misc/mediatek/mkp/mkp_main.c#L29
 -// ^2: https://github.com/torvalds/linux/commit/c0eb315ad9719e41ce44708455cc69df7ac9f3f8
  // Runs under stop_machine; propagate errors without console output.
- static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
+-static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)
++static int ksu_patch_text_nosync(struct patch_text_info *pp)
  {
 -    unsigned long p = (unsigned long)dst;
-+    unsigned long va = (unsigned long)dst;
++    unsigned long va = (unsigned long)pp->dst;
++    size_t len = pp->len;
 +    unsigned long sec_size = 1UL << PMD_SHIFT;
-+    unsigned long sec_va, sec_pa, ro_end;
-+    u32 sig[2];
++    unsigned long sec_va, sec_pa, ro_end, pgd_idx, pmd_idx, pmd_va;
++    u64 ttbr1, pgd_entry = 0, old = 0, new;
      int ret;
  
 -    int phy_err;
@@ -1558,26 +1620,19 @@ index fdbb5dea..74d05a60 100644
 -    if (phy_err) {
 -        ret = phy_err;
 -        goto err;
--    }
--
--    void *map = set_fixmap_offset(FIX_TEXT_POKE0, phy);
--
--    ret = (int)copy_to_kernel_nofault(map, src, len);
--
--    clear_fixmap(FIX_TEXT_POKE0);
--
 +    /* Fast path: succeeds for writable targets (.data) and for kernels
 +     * built without STRICT_KERNEL_RWX. */
-+    ret = (int)probe_kernel_write(dst, src, len);
++    ret = (int)probe_kernel_write(pp->dst, pp->src, len);
 +    if (!ret)
 +        goto out;
 +
-+    /* Read-only rodata needs the remap dance; everything else (.text,
-+     * exception tables) is refused: remapping those ranges is either
-+     * rejected by the kernel's live-mapping checks (PTE_CONT entries in
-+     * the text segment) or would flip unrelated pages read-only. */
-+    if (va < ksu___start_rodata || va >= ksu___end_rodata)
++    /* Read-only rodata needs the pmd flip; everything else (.text,
++     * exception tables) is refused: the flip below is bounded to whole
++     * 2MB sections that mark_rodata_ro() turned read-only at boot. */
++    if (va < ksu___start_rodata || va >= ksu___end_rodata) {
++        pp->stage = KSU_PTI_RANGE;
 +        return ret;
++    }
 +
 +    sec_va = va & ~(sec_size - 1);
 +    /* vivo links .bss.rtic (struct selinux_state) into the tail of the
@@ -1585,37 +1640,130 @@ index fdbb5dea..74d05a60 100644
 +     * __init_begin. __init_begin is name-stripped from kallsyms, so use
 +     * the rounded-up __end_rodata as a conservative stand-in: every
 +     * section below it was made read-only by mark_rodata_ro() as a whole
-+     * section, and restoring PAGE_KERNEL_RO only returns the permission
-+     * the kernel itself set at boot. */
++     * section, and restoring the original descriptor only returns the
++     * permission the kernel itself set at boot. */
 +    ro_end = (ksu___end_rodata + sec_size - 1) & ~(sec_size - 1);
-+    if (sec_va < ksu___start_rodata || sec_va + sec_size > ro_end)
++    if (sec_va < ksu___start_rodata || sec_va + sec_size > ro_end) {
++        pp->stage = KSU_PTI_SECTION;
 +        return -EPERM;
++    }
 +
-+    /* The pmd-level update needs a section-aligned physical address;
++    /* The pmd flip needs a section-aligned physical address;
 +     * kimage_voffset is 2MB aligned on this device (aligned image
 +     * placement), but verify instead of assuming. */
 +    sec_pa = sec_va - kimage_voffset;
-+    if (sec_pa & (sec_size - 1))
++    if (sec_pa & (sec_size - 1)) {
++        pp->stage = KSU_PTI_SECTION;
 +        return -EPERM;
++    }
++    pp->sec_va = sec_va;
++    pp->sec_pa = sec_pa;
 +
-+    /* Signature check (see ksu_ump_sig above) before parking all CPUs. */
-+    if (probe_kernel_read(sig, (const void *)ksu_update_mapping_prot, sizeof(sig)) ||
-+        sig[0] != ksu_ump_sig[0] || sig[1] != ksu_ump_sig[1])
++    /* Walk the live image tables: TTBR1_EL1 holds swapper_pg_dir,
++     * which is head.S-placed image .bss and thus reachable at
++     * pgd_pa + kimage_voffset. */
++    asm volatile("mrs %0, ttbr1_el1" : "=r"(ttbr1));
++    pgd_idx = (sec_va >> PGDIR_SHIFT) & (PTRS_PER_PGD - 1);
++    ret = (int)probe_kernel_read(&pgd_entry,
++            (const void *)((ttbr1 & KSU_TBL_ADDR_MASK) + kimage_voffset + pgd_idx * sizeof(pgd_entry)),
++            sizeof(pgd_entry));
++    pp->pgd_entry = pgd_entry;
++    if (ret) {
++        pp->stage = KSU_PTI_PGD_READ;
++        return ret;
++    }
++    /* With PGTABLE_LEVELS=3 the pgd entry is the pud entry: it must be
++     * a table descriptor pointing at the L1 (pmd) table. */
++    if ((pgd_entry & PMD_TYPE_MASK) != PUD_TYPE_TABLE) {
++        pp->stage = KSU_PTI_PGD_TYPE;
 +        return -EPERM;
++    }
 +
-+    ksu_update_mapping_prot(sec_pa, sec_va, sec_size, PAGE_KERNEL);
-+    ret = (int)probe_kernel_write(dst, src, len);
-+    ksu_update_mapping_prot(sec_pa, sec_va, sec_size, PAGE_KERNEL_RO);
-+
++    /* The L1 table is head.S-placed image .bss as well, writable through
++     * the image mapping; if that does not validate, retry through the
++     * linear map, which covers all RAM and stays writable outside
++     * mark_linear_text_alias_ro()'s [_text, __init_begin) span. */
++    pmd_idx = (sec_va >> PMD_SHIFT) & (PTRS_PER_PMD - 1);
++    pmd_va = (pgd_entry & KSU_TBL_ADDR_MASK) + kimage_voffset + pmd_idx * sizeof(old);
++    ret = (int)probe_kernel_read(&old, (const void *)pmd_va, sizeof(old));
++    if (ret || (old & PMD_TYPE_MASK) != PMD_TYPE_SECT || (old & KSU_SECT_ADDR_MASK) != sec_pa) {
++        pmd_va = (pgd_entry & KSU_TBL_ADDR_MASK) + PAGE_OFFSET - memstart_addr + pmd_idx * sizeof(old);
++        ret = (int)probe_kernel_read(&old, (const void *)pmd_va, sizeof(old));
++    }
++    pp->pmd_old = old;
++    /* Hard validation before any write: the entry must be the section
++     * descriptor of exactly the physical section we computed. */
++    if (ret) {
++        pp->stage = KSU_PTI_PMD_READ;
++        return ret;
++    }
++    if ((old & PMD_TYPE_MASK) != PMD_TYPE_SECT || (old & KSU_SECT_ADDR_MASK) != sec_pa) {
++        pp->stage = KSU_PTI_PMD_VALIDATE;
++        return -EPERM;
+     }
+ 
+-    void *map = set_fixmap_offset(FIX_TEXT_POKE0, phy);
++    /* Clear AP[2] (PTE_RDONLY): the exact inverse of what
++     * mark_rodata_ro() did to this descriptor at boot. */
++    new = old & ~PTE_RDONLY;
++    if (probe_kernel_write((void *)pmd_va, &new, sizeof(new))) {
++        pp->stage = KSU_PTI_PMD_WRITE;
++        return -EPERM;
++    }
++    ksu_flush_section_tlb(sec_va, sec_size);
+ 
+-    ret = (int)copy_to_kernel_nofault(map, src, len);
++    ret = (int)probe_kernel_write(pp->dst, pp->src, len);
+ 
+-    clear_fixmap(FIX_TEXT_POKE0);
++    /* Restore the read-only section descriptor regardless of the write
++     * result; a failed restore leaves rodata writable, so it overrides
++     * the payload error to be reported loudly. */
++    if (probe_kernel_write((void *)pmd_va, &old, sizeof(old))) {
++        pp->stage = KSU_PTI_PMD_RESTORE;
++        ret = -EFAULT;
++    }
++    ksu_flush_section_tlb(sec_va, sec_size);
+ 
 +out:
      if (!ret) {
-         if (flags & KSU_PATCH_TEXT_FLUSH_ICACHE)
-             ksu_flush_icache((uintptr_t)dst, (uintptr_t)dst + len);
-         if (flags & KSU_PATCH_TEXT_FLUSH_DCACHE)
-             ksu_flush_dcache(dst, len);
+-        if (flags & KSU_PATCH_TEXT_FLUSH_ICACHE)
+-            ksu_flush_icache((uintptr_t)dst, (uintptr_t)dst + len);
+-        if (flags & KSU_PATCH_TEXT_FLUSH_DCACHE)
+-            ksu_flush_dcache(dst, len);
++        if (pp->flags & KSU_PATCH_TEXT_FLUSH_ICACHE)
++            ksu_flush_icache((uintptr_t)pp->dst, (uintptr_t)pp->dst + len);
++        if (pp->flags & KSU_PATCH_TEXT_FLUSH_DCACHE)
++            ksu_flush_dcache(pp->dst, len);
      }
 -
 -err:
+     return ret;
+ }
+ 
+ static int ksu_patch_text_cb(void *arg)
+ {
+     struct patch_text_info *pp = arg;
+-    void *dst = pp->dst, *src = pp->src;
+-    size_t len = pp->len;
+-    int flags = pp->flags;
+-
+     int ret = 0;
+ 
+     /* The last CPU becomes master */
+     if (atomic_inc_return(&pp->cpu_count) == num_online_cpus()) {
+-        ret = ksu_patch_text_nosync(dst, src, len, flags);
++        ret = ksu_patch_text_nosync(pp);
+         /* Notify other processors with an additional increment. */
+         atomic_inc(&pp->cpu_count);
+     } else {
+@@ -187,7 +301,8 @@ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
+ 
+     ret = stop_machine(ksu_patch_text_cb, &info, cpu_online_mask);
+     if (ret)
+-        pr_err("failed to patch kernel address 0x%lx: %d\n", (unsigned long)dst, ret);
++        pr_err("failed to patch kernel address 0x%lx: %d (stage %d, sec_va 0x%lx, sec_pa 0x%lx, pgd_entry 0x%llx, pmd_old 0x%llx)\n",
++               (unsigned long)dst, ret, info.stage, info.sec_va, info.sec_pa, info.pgd_entry, info.pmd_old);
      return ret;
  }
  
@@ -2018,10 +2166,10 @@ index 795d94da..3f0bba07 100644
  
 diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
 new file mode 100644
-index 00000000..6bebbb1e
+index 00000000..211ab2fe
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.c
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,362 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Central registry for target-kernel symbols that are not exported.
@@ -2133,7 +2281,6 @@ index 00000000..6bebbb1e
 +struct task_struct *(*ksu_find_task_by_vpid)(pid_t nr);
 +struct rw_semaphore *ksu_uts_sem;
 +rwlock_t *ksu_tasklist_lock;
-+void (*ksu_update_mapping_prot)(phys_addr_t phys, unsigned long virt, phys_addr_t size, pgprot_t prot);
 +unsigned long ksu___start_rodata;
 +unsigned long ksu___end_rodata;
 +
@@ -2325,7 +2472,6 @@ index 00000000..6bebbb1e
 +    { "find_task_by_vpid", &ksu_find_task_by_vpid },
 +    { "uts_sem", &ksu_uts_sem },
 +    { "tasklist_lock", &ksu_tasklist_lock },
-+    { "update_mapping_prot", &ksu_update_mapping_prot },
 +    { "__start_rodata", &ksu___start_rodata },
 +    { "__end_rodata", &ksu___end_rodata },
 +};
@@ -2388,10 +2534,10 @@ index 00000000..6bebbb1e
 +}
 diff --git a/kernel/infra/kernel_syms.h b/kernel/infra/kernel_syms.h
 new file mode 100644
-index 00000000..1958b70f
+index 00000000..a82145e6
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.h
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,153 @@
 +#ifndef __KSU_KERNEL_SYMS_H
 +#define __KSU_KERNEL_SYMS_H
 +
@@ -2522,12 +2668,11 @@ index 00000000..1958b70f
 +extern rwlock_t *ksu_tasklist_lock;
 +
 +/*
-+ * arm64 4.19 image remapping: update_mapping_prot() is the kernel's own
-+ * live remap primitive (what mark_rodata_ro() uses at boot); the section
-+ * markers bound the read-only region that needs the remap dance in
-+ * hook/arm64/patch_memory.c.
++ * arm64 4.19 image patching: the section markers bound the read-only
++ * region that needs the pmd permission flip in
++ * hook/arm64/patch_memory.c. kimage_voffset and memstart_addr are
++ * EXPORT_SYMBOL'd on this kernel and imported directly there.
 + */
-+extern void (*ksu_update_mapping_prot)(phys_addr_t phys, unsigned long virt, phys_addr_t size, pgprot_t prot);
 +extern unsigned long ksu___start_rodata;
 +extern unsigned long ksu___end_rodata;
 +
