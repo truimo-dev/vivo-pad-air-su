@@ -102,6 +102,32 @@ index 5941f2dc..7855fd2a 100644
  MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
  #endif
 +#endif
+diff --git a/kernel/extension/cpu_spoof.c b/kernel/extension/cpu_spoof.c
+index 9dcc1b37..dd019154 100644
+--- a/kernel/extension/cpu_spoof.c
++++ b/kernel/extension/cpu_spoof.c
+@@ -168,6 +168,13 @@ static int set_spoof_cpu(const struct ksu_set_spoof_cpu_cmd *cmd)
+                 }
+ #endif
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
++                /*
++                 * struct clocksource::vdso_clock_mode exists only since
++                 * v5.3; on older kernels the vdso_data clock_mode write
++                 * above is the only knob and curr_clocksource needs no
++                 * update.
++                 */
+                 {
+                     struct clocksource **curr_cs_ptr =
+                         (struct clocksource **)find_kernel_symbol_exact(
+@@ -180,6 +187,7 @@ static int set_spoof_cpu(const struct ksu_set_spoof_cpu_cmd *cmd)
+                         ++missing;
+                     }
+                 }
++#endif
+ 
+                 {
+                     enum vdso_clock_mode *vd_default =
 diff --git a/kernel/extension/kpm/compact.c b/kernel/extension/kpm/compact.c
 index 0fe53770..31bde0e7 100644
 --- a/kernel/extension/kpm/compact.c
