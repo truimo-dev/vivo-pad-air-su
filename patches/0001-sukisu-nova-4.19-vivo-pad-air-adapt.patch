@@ -153,6 +153,34 @@ index 0fe53770..31bde0e7 100644
              return (unsigned long)symbol->addr;
      }
  
+diff --git a/kernel/extension/kpm/kpm.c b/kernel/extension/kpm/kpm.c
+index e1200a7b..4bb43e72 100644
+--- a/kernel/extension/kpm/kpm.c
++++ b/kernel/extension/kpm/kpm.c
+@@ -8,6 +8,7 @@
+ #include <linux/string.h>
+ #include <linux/uaccess.h>
+ #include <linux/kernel.h>
++#include <linux/version.h>
+ #ifdef CONFIG_ARM64
+ #include <asm/ptrace.h>
+ #endif
+@@ -319,7 +320,15 @@ int do_kpm(void __user *arg)
+     int result;
+     /* Called only through the manager_or_root-authorized extension ioctl. */
+     if (copy_from_user(&cmd, arg, sizeof(cmd))) return -EFAULT;
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 0, 0)
++    /*
++     * 4.19 arm64 keeps the historical 3-arg access_ok; the type argument
++     * is ignored by the macro, so a dummy 0 is passed.
++     */
++    if (!access_ok(0, u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;
++#else
+     if (!access_ok(u64_to_user_ptr(cmd.result_code), sizeof(result))) return -EFAULT;
++#endif
+     result = handle_kpm(&cmd);
+     return copy_to_user(u64_to_user_ptr(cmd.result_code), &result, sizeof(result)) ? -EFAULT : 0;
+ }
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
 index 9d4dd6ff..fce6b375 100644
 --- a/kernel/feature/selinux_hide.c
@@ -1537,7 +1565,7 @@ index 795d94da..3f0bba07 100644
  
 diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
 new file mode 100644
-index 00000000..8cbe3516
+index 00000000..d53d0df5
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.c
 @@ -0,0 +1,294 @@
@@ -1605,7 +1633,7 @@ index 00000000..8cbe3516
 +int (*ksu_ebitmap_cpy)(struct ebitmap *dst, struct ebitmap *src);
 +
 +int (*ksu_avc_has_perm)(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, u32 requested,
-+                        struct avc_audit_data *auditdata);
++                        struct common_audit_data *auditdata);
 +int (*ksu_avc_ss_reset)(struct selinux_avc *avc, u32 seqno);
 +void (*ksu_selnl_notify_policyload)(u32 seqno);
 +void (*ksu_selinux_status_update_policyload)(struct selinux_state *state, u32 seqno);
@@ -1837,7 +1865,7 @@ index 00000000..8cbe3516
 +}
 diff --git a/kernel/infra/kernel_syms.h b/kernel/infra/kernel_syms.h
 new file mode 100644
-index 00000000..c5a8456c
+index 00000000..1f2c8c58
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.h
 @@ -0,0 +1,150 @@
@@ -1868,7 +1896,7 @@ index 00000000..c5a8456c
 +struct selinux_state;
 +struct selinux_ss;
 +struct selinux_avc;
-+struct avc_audit_data;
++struct common_audit_data;
 +struct av_decision;
 +struct extended_perms;
 +struct kmem_cache;
@@ -1904,7 +1932,7 @@ index 00000000..c5a8456c
 +extern int (*ksu_ebitmap_cpy)(struct ebitmap *dst, struct ebitmap *src);
 +
 +extern int (*ksu_avc_has_perm)(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, u32 requested,
-+                               struct avc_audit_data *auditdata);
++                               struct common_audit_data *auditdata);
 +extern int (*ksu_avc_ss_reset)(struct selinux_avc *avc, u32 seqno);
 +extern void (*ksu_selnl_notify_policyload)(u32 seqno);
 +extern void (*ksu_selinux_status_update_policyload)(struct selinux_state *state, u32 seqno);
