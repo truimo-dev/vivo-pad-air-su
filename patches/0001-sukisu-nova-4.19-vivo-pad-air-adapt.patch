@@ -850,10 +850,18 @@ index 9d4dd6ff..fce6b375 100644
      {
          ebitmap_for_each_positive_bit(tattr, tnode, j)
 diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
-index 003f86b6..07e37679 100644
+index 003f86b6..623dbda4 100644
 --- a/kernel/feature/sucompat.c
 +++ b/kernel/feature/sucompat.c
-@@ -16,6 +16,7 @@
+@@ -5,7 +5,6 @@
+ #include <linux/preempt.h>
+ #include <linux/printk.h>
+ #include <linux/mm.h>
+-#include <linux/pgtable.h>
+ #include <linux/uaccess.h>
+ #include <asm/current.h>
+ #include <linux/cred.h>
+@@ -16,6 +15,7 @@
  #include <linux/ptrace.h>
  
  #include "arch.h"
@@ -861,7 +869,7 @@ index 003f86b6..07e37679 100644
  #include "policy/allowlist.h"
  #include "policy/feature.h"
  #include "klog.h" // IWYU pragma: keep
-@@ -93,7 +94,7 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
+@@ -93,7 +93,7 @@ long ksu_handle_faccessat_sucompat(int orig_nr, struct pt_regs *regs)
  
      char path[sizeof(su_path) + 1];
      memset(path, 0, sizeof(path));
@@ -870,7 +878,7 @@ index 003f86b6..07e37679 100644
  
      if (unlikely(!memcmp(path, su_path, sizeof(su_path)))) {
          old_cred = override_creds(ksu_cred);
-@@ -128,7 +129,7 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
+@@ -128,7 +128,7 @@ long ksu_handle_stat_sucompat(int orig_nr, struct pt_regs *regs)
  
      char path[sizeof(su_path) + 1];
      memset(path, 0, sizeof(path));
@@ -1503,7 +1511,7 @@ index 795d94da..3f0bba07 100644
  
 diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
 new file mode 100644
-index 00000000..b60b9a37
+index 00000000..8cbe3516
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.c
 @@ -0,0 +1,294 @@
@@ -1527,7 +1535,7 @@ index 00000000..b60b9a37
 + */
 +#include <linux/compiler.h>
 +#include <linux/errno.h>
-+#include <linux/find.h>
++#include <linux/bitops.h>
 +#include <linux/gfp.h>
 +#include <linux/kernel.h>
 +#include <linux/printk.h>
@@ -1803,7 +1811,7 @@ index 00000000..b60b9a37
 +}
 diff --git a/kernel/infra/kernel_syms.h b/kernel/infra/kernel_syms.h
 new file mode 100644
-index 00000000..f6c53c8a
+index 00000000..c5a8456c
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.h
 @@ -0,0 +1,150 @@
@@ -1823,7 +1831,7 @@ index 00000000..f6c53c8a
 +#include <linux/task_work.h>
 +#include <linux/tracepoint.h>
 +#include <linux/types.h>
-+#include <linux/uid.h>
++#include <linux/uidgid.h>
 +#include <asm/pgtable-types.h>
 +
 +#include "ss/avtab.h"
@@ -1958,17 +1966,17 @@ index 00000000..f6c53c8a
 +
 +#endif
 diff --git a/kernel/infra/su_mount_ns.c b/kernel/infra/su_mount_ns.c
-index 5f6551bc..066c9b19 100644
+index 5f6551bc..65d43e57 100644
 --- a/kernel/infra/su_mount_ns.c
 +++ b/kernel/infra/su_mount_ns.c
-@@ -12,17 +12,40 @@
+@@ -12,17 +12,38 @@
  #include <linux/slab.h>
  #include <linux/syscalls.h>
  #include <linux/task_work.h>
 +#include <linux/uaccess.h>
  #include <linux/version.h>
- #include <uapi/linux/mount.h>
- 
+-#include <uapi/linux/mount.h>
+-
  #include "arch.h"
  #include "klog.h" // IWYU pragma: keep
  #include "ksu.h"
@@ -2002,7 +2010,7 @@ index 5f6551bc..066c9b19 100644
  
  // global mode , need CAP_SYS_ADMIN and CAP_SYS_CHROOT to perform setns
  static void ksu_mnt_ns_global(void)
-@@ -68,7 +91,9 @@ try_setns:
+@@ -68,7 +89,9 @@ try_setns:
          goto out;
      }
      struct path ns_path;
@@ -2013,7 +2021,7 @@ index 5f6551bc..066c9b19 100644
      put_task_struct(pid1_task);
      if (ret) {
          pr_warn("failed get path for init mount namespace: %ld\n", ret);
-@@ -125,7 +150,11 @@ static void ksu_mnt_ns_individual(void)
+@@ -125,7 +148,11 @@ static void ksu_mnt_ns_individual(void)
      // make root mount private
      struct path root_path;
      get_fs_root(current->fs, &root_path);
@@ -3145,9 +3153,18 @@ index 06498aae..f6e0031a 100644
  
  void ksu_destroy_sepolicy(struct selinux_policy *orig);
 diff --git a/kernel/sulog/event.c b/kernel/sulog/event.c
-index 51d6fa84..bca3d92e 100644
+index 51d6fa84..cfd9f663 100644
 --- a/kernel/sulog/event.c
 +++ b/kernel/sulog/event.c
+@@ -2,7 +2,7 @@
+ #include <linux/compat.h>
+ #include <linux/cred.h>
+ #include <linux/gfp.h>
+-#include <linux/minmax.h>
++#include <linux/kernel.h>
+ #include <linux/overflow.h>
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
 @@ -16,6 +16,7 @@
  
  #include "feature/sulog.h"
