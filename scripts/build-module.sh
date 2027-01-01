@@ -66,9 +66,20 @@ fi
 K="$WORK/msm-4.19"
 MAKE="make -C $K ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
 
-echo "==> [3/6] SUBLEVEL 157 -> 152, defconfig, MODULE_SIG off"
+echo "==> [3/6] SUBLEVEL 157 -> 152, defconfig, MODULE_SIG off, CC wrapper off"
 sed -i 's/^SUBLEVEL = 157$/SUBLEVEL = 152/' "$K/Makefile"
 grep -q '^SUBLEVEL = 152$' "$K/Makefile" || { echo "FATAL: SUBLEVEL sed missed" >&2; exit 1; }
+# msm-4.19 wraps the compiler in a python2 warnings-as-errors scanner:
+#   CC = $(PYTHON2) $(srctree)/scripts/gcc-wrapper.py $(REAL_CC)
+# Ubuntu 22.04 has no python2, so every $(CC) probe (gcc-version.sh,
+# Kconfig $(shell,...), cc-option checks) dies with "python2: not found".
+# Drop the wrapper: CC = REAL_CC (= $(CROSS_COMPILE)gcc). Enforcement of
+# forbidden warnings is irrelevant for an external module build.
+sed -i 's|^CC[[:space:]]*= \$(PYTHON2) .*$|CC\t\t= $(REAL_CC)|' "$K/Makefile"
+if grep -q 'gcc-wrapper.py' "$K/Makefile"; then
+    echo "FATAL: gcc-wrapper sed missed" >&2
+    exit 1
+fi
 $MAKE vendor/kona-perf_defconfig
 "$K/scripts/config" -d MODULE_SIG -d MODULE_SIG_FORCE -d MODULE_SIG_ALL
 $MAKE olddefconfig

@@ -39,7 +39,11 @@ export BINDGEN_EXTRA_CLANG_ARGS_$UTRIPLE="--sysroot=$LLVM_BIN/../sysroot -I$LLVM
 # build.rs derives VERSION_CODE = 30000 + 996 + git rev-list --count HEAD
 # (= 35198 at this commit) — the same value build-module.sh pins as the
 # module's KSU_VERSION.
+# SukiSU-Nova's root Cargo.toml makes the repo a workspace, so cargo would
+# place artifacts in the workspace root target/; pin CARGO_TARGET_DIR to
+# make the output path independent of the workspace layout.
+export CARGO_TARGET_DIR="$WORK/ksud-target"
 cargo build --release --target "$TRIPLE" \
     --manifest-path "$WORK/SukiSU-Nova/userspace/ksud/Cargo.toml"
-cp "$WORK/SukiSU-Nova/userspace/ksud/target/$TRIPLE/release/ksud" "$WORK/ksud"
+cp "$CARGO_TARGET_DIR/$TRIPLE/release/ksud" "$WORK/ksud"
 echo "==> OK: $WORK/ksud"

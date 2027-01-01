@@ -46,8 +46,10 @@ supercall version handshake matches.
 - **module** — `scripts/build-module.sh`: clones both sources, applies
   patches, `vendor/kona-perf_defconfig` + `MODULE_SIG` off (the exploit
   load path calls kernel-internal module-load functions, so signature
-  enforcement never applies), `modules_prepare`, selinux genheaders,
-  then the external `M=` build with `CONFIG_KPM=y`. Asserts the vermagic
+  enforcement never applies) + the QC `python2` `gcc-wrapper.py` dropped
+  from `CC` (Ubuntu 22.04 has no python2; every `$(CC)` probe would die),
+  `modules_prepare`, selinux genheaders, then the external `M=` build with
+  `CONFIG_KPM=y`. Asserts the vermagic
   equals `4.19.152-perf+ SMP preempt mod_unload modversions aarch64`.
 - **ksud** — `scripts/build-ksud.sh`: rust + NDK r27c cross build for
   `aarch64-linux-android` (API 26).
