@@ -2720,19 +2720,20 @@ index fe4cfd6b..d8337c21 100644
      kvfree(payload);
  
 diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
-index e5dcc4d3..c1311c10 100644
+index e5dcc4d3..af35a4b3 100644
 --- a/kernel/selinux/selinux.c
 +++ b/kernel/selinux/selinux.c
-@@ -5,6 +5,8 @@
+@@ -5,6 +5,9 @@
  #include "linux/version.h"
  #include "klog.h" // IWYU pragma: keep
  #include "ksu.h"
 +#include "infra/kernel_syms.h"
 +#include <security.h>
++#include "util.h"
  
  /*
   * Cached SID values for frequently checked contexts.
-@@ -72,20 +74,21 @@ void setup_ksu_cred(void)
+@@ -72,20 +75,21 @@ void setup_ksu_cred(void)
  void setenforce(bool enforce)
  {
  #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
