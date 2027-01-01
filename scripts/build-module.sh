@@ -10,7 +10,9 @@
 #      runtime registry for unexported symbols, 4.19 fsnotify/pid/cred APIs,
 #      per-version feature guards, KPM compact kallsyms fix, ...)
 #   3. clone msm-4.19 @ LA.UM.9.12.c25-06900-SMxx50.QSSI13c28.0 — the exact
-#      tag the device Image was built from — and sed SUBLEVEL 157 -> 152
+#      tag the device Image was built from — and sed SUBLEVEL 157 -> 152,
+#      then apply patches/0002 (pad struct module to the device kernel's
+#      measured layout: init@0x180, exit@0x350, sizeof 0x380)
 #   4. vendor/kona-perf_defconfig; disable MODULE_SIG (the exploit load path
 #      calls the kernel's internal module-load functions directly, so
 #      signature enforcement never applies, but MODULE_SIG_ALL would demand
@@ -21,7 +23,9 @@
 #      KSU_VERSION so module and ksud agree even if upstream main moves
 #
 # Output: $WORK/kernelsu.ko, asserted to carry vermagic
-# "4.19.152-perf+ SMP preempt mod_unload modversions aarch64".
+# "4.19.152-perf+ SMP preempt mod_unload modversions aarch64" and the
+# device struct-module layout (this_module size 0x380, init@0x180,
+# exit@0x350).
 set -euo pipefail
 
 KSU_REPO=https://github.com/SukiSU-Nova/SukiSU-Nova
@@ -62,6 +66,15 @@ if [ "$KSHA" != "$KERNEL_SHA" ]; then
     echo "FATAL: msm-4.19 HEAD $KSHA != pinned $KERNEL_SHA" >&2
     exit 1
 fi
+
+# The device kernel is built from a vivo tree whose struct module carries
+# extra fields: its loader reads init/exit/sizeof of the module's
+# .gnu.linkonce.this_module at 0x180/0x350/0x380. An unpatched tree emits
+# 0x170/0x310/0x340, which the device kernel misparses (the init pointer
+# relocation lands on num_gpl_future_syms and oopses verify_export_symbols).
+# 0002 pads the struct to the device layout before anything is compiled.
+git -C "$WORK/msm-4.19" apply --check "$REPO_ROOT/patches/0002-device-struct-module-layout.patch"
+git -C "$WORK/msm-4.19" apply "$REPO_ROOT/patches/0002-device-struct-module-layout.patch"
 
 K="$WORK/msm-4.19"
 MAKE="make -C $K ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
@@ -116,5 +129,26 @@ if [ "$VERMAGIC" != "$EXPECTED_VERMAGIC" ]; then
     echo "FATAL: vermagic mismatch (want: $EXPECTED_VERMAGIC)" >&2
     exit 1
 fi
+
+# Assert the device-layout fix took effect: .gnu.linkonce.this_module must
+# be sizeof(struct module) = 0x380 with the init_module relocation at 0x180
+# and cleanup_module at 0x350, matching the vivo device kernel's layout.
+READELF=$(command -v readelf || command -v aarch64-linux-gnu-readelf) || {
+    echo "FATAL: no readelf found" >&2
+    exit 1
+}
+MODSZ=$($READELF -SW "$KO" | awk '$2 == ".gnu.linkonce.this_module" {print $6}
+    $3 == ".gnu.linkonce.this_module" {print $7}')
+INIT_OFF=$($READELF -rW "$KO" | awk '
+    /^Relocation section/ {m = /\.rela\.gnu\.linkonce\.this_module/}
+    m && $5 == "init_module" {print $1}')
+EXIT_OFF=$($READELF -rW "$KO" | awk '
+    /^Relocation section/ {m = /\.rela\.gnu\.linkonce\.this_module/}
+    m && $5 == "cleanup_module" {print $1}')
+echo "==> this_module: size=$MODSZ init@$INIT_OFF exit@$EXIT_OFF"
+[ "$MODSZ" = "000380" ] || { echo "FATAL: this_module size $MODSZ != 0x380" >&2; exit 1; }
+[ "$INIT_OFF" = "0000000000000180" ] || { echo "FATAL: init_module reloc $INIT_OFF != 0x180" >&2; exit 1; }
+[ "$EXIT_OFF" = "0000000000000350" ] || { echo "FATAL: cleanup_module reloc $EXIT_OFF != 0x350" >&2; exit 1; }
+
 cp "$KO" "$WORK/kernelsu.ko"
 echo "==> OK: $WORK/kernelsu.ko"

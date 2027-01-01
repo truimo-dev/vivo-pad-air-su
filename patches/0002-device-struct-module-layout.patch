@@ -1,0 +1,32 @@
+diff --git a/include/linux/module.h b/include/linux/module.h
+index 352c6a60..f44229ae 100644
+--- a/include/linux/module.h
++++ b/include/linux/module.h
+@@ -397,6 +397,17 @@ struct module {
+ 	unsigned int num_exentries;
+ 	struct exception_table_entry *extable;
+ 
++	/*
++	 * Reserved: the vivo DPD2305B device kernel (4.19.152-perf+) carries
++	 * tree additions that make its struct module 0x40 bytes larger than
++	 * this tree's, with init at 0x180, exit at 0x350, sizeof 0x380
++	 * (measured from its load_module/do_init_module code). The loader
++	 * only reads name/init/exit from the module image and overwrites
++	 * every other field during load, so this reserved space lets a
++	 * module built from this tree be loaded by that kernel.
++	 */
++	u8 __device_layout_pad_init[0x10];
++
+ 	/* Startup function. */
+ 	int (*init)(void);
+ 
+@@ -475,6 +486,9 @@ struct module {
+ 	/* What modules do I depend on? */
+ 	struct list_head target_list;
+ 
++	/* see __device_layout_pad_init above */
++	u8 __device_layout_pad_exit[0x30];
++
+ 	/* Destruction function. */
+ 	void (*exit)(void);
+ 
