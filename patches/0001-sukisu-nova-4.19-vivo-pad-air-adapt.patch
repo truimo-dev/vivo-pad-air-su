@@ -55,10 +55,10 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..7f015b45 100644
+index 5941f2dc..a033c3cd 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
-@@ -4,8 +4,10 @@
+@@ -4,8 +4,12 @@
  #include <linux/module.h>
  #include <linux/rcupdate.h>
  #include <linux/sched.h>
@@ -66,10 +66,12 @@ index 5941f2dc..7f015b45 100644
  #include <linux/workqueue.h>
  #include <linux/moduleparam.h>
 +#include <linux/delay.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
  
  #include "policy/allowlist.h"
  #include "policy/app_profile.h"
-@@ -31,6 +33,7 @@
+@@ -31,6 +35,7 @@
  #include "feature/shell_su_adb_only.h"
  #include "feature/module_blacklist.h"
  #include "infra/symbol_resolver.h"
@@ -77,22 +79,47 @@ index 5941f2dc..7f015b45 100644
  #include "preinit/preinit.h"
  #include "extension/extension.h"
  
-@@ -101,6 +104,22 @@ module_param(spoof_release, charp, 0);
+@@ -101,10 +106,56 @@ module_param(spoof_release, charp, 0);
  static char *spoof_version = NULL;
  module_param(spoof_version, charp, 0);
  
 +static bool init_trace = false;
 +module_param(init_trace, bool, 0);
 +
++static int ksu_progress;
++static int ksu_trace_n;
++
++static int ksu_prog_show(struct seq_file *m, void *v)
++{
++    seq_printf(m, "%d\n", READ_ONCE(ksu_progress));
++    return 0;
++}
++
++static int ksu_prog_open(struct inode *inode, struct file *file)
++{
++    return single_open(file, ksu_prog_show, NULL);
++}
++
++static const struct file_operations ksu_prog_fops = {
++    .owner = THIS_MODULE,
++    .open = ksu_prog_open,
++    .read = seq_read,
++    .llseek = seq_lseek,
++    .release = single_release,
++};
++
 +/*
-+ * Init breadcrumb: prints before every major step; with init_trace=1 it
-+ * also sleeps long enough that a host-side dmesg poller samples between
-+ * steps, so a hard hang (this kernel has no pstore) is pinpointed by the
-+ * last line that reached kmsg.
++ * Init breadcrumb: marks progress in /proc/ksu_progress (world-readable;
++ * kmsg is root-only on this device and there is no pstore, so this is the
++ * only hang locator that survives a loader-induced hard reset), prints
++ * the step to kmsg, and with init_trace=1 sleeps long enough that a
++ * host-side poller samples between steps.
 + */
 +static void ksu_trace_step(const char *step)
 +{
-+    pr_info("ksu init: %s\n", step);
++    ksu_trace_n++;
++    WRITE_ONCE(ksu_progress, ksu_trace_n);
++    pr_info("ksu init: %d %s\n", ksu_trace_n, step);
 +    if (init_trace)
 +        msleep(600);
 +}
@@ -100,7 +127,16 @@ index 5941f2dc..7f015b45 100644
  int __init kernelsu_init(void)
  {
      int ret;
-@@ -149,7 +168,16 @@ int __init kernelsu_init(void)
+ 
++    /* First: give unprivileged shells a live progress channel.  kmsg is
++     * root-only on this device and there is no pstore, so this is the only
++     * hang locator that survives a loader-induced hard reset. */
++    proc_create("ksu_progress", 0444, NULL, &ksu_prog_fops);
++
+     pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
+ #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
+     // If the kernel has the hardening patch, X86_FEATURE_INDIRECT_SAFE must be set
+@@ -149,7 +200,27 @@ int __init kernelsu_init(void)
  
      pr_info("initializing symbol resolver\n");
      ksu_init_symbol_resolver();
@@ -112,31 +148,53 @@ index 5941f2dc..7f015b45 100644
 +        ksu_cred = NULL;
 +        return ret;
 +    }
++
++    if (ksu_late_loaded) {
++        /*
++         * The loader's "disable SELinux" wide store corrupts the
++         * collateral fields of struct selinux_state (checkreqprot,
++         * initialized, policycap[]); re-derive them from the live
++         * policydb before anything runs under enforcing.
++         */
++        ksu_trace_step("selinux-state-repair");
++        ksu_selinux_state_repair();
++    }
  
 +    ksu_trace_step("selinux-inode-init");
      ret = ksu_selinux_inode_init();
      if (ret) {
          put_cred(ksu_cred);
-@@ -161,8 +189,10 @@ int __init kernelsu_init(void)
+@@ -161,51 +232,89 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
 +    ksu_trace_step("syscall-hook-init");
      ksu_syscall_hook_init();
  
-+    ksu_trace_step("hooks-and-features-init");
++    ksu_trace_step("feature-init");
      ksu_feature_init();
++    ksu_trace_step("sulog-init");
      ksu_sulog_init();
++    ksu_trace_step("adb-root-init");
      ksu_adb_root_init();
-@@ -171,6 +201,7 @@ int __init kernelsu_init(void)
++    ksu_trace_step("lsm-hook-init");
+     ksu_lsm_hook_init();
++    ksu_trace_step("selinux-hide-init");
+     ksu_selinux_hide_init();
++    ksu_trace_step("avc-spoof-init");
      ksu_avc_spoof_init();
++    ksu_trace_step("shell-su-adb-only-init");
      ksu_shell_su_adb_only_init();
  
-+    ksu_trace_step("supercalls-app-profile-extension");
++    ksu_trace_step("supercalls-init");
      ksu_supercalls_init();
++    ksu_trace_step("app-profile-init");
      ksu_app_profile_init();
++    ksu_trace_step("extension-init");
      ksu_extension_init();
-@@ -179,37 +210,52 @@ int __init kernelsu_init(void)
++    ksu_trace_step("extension-register-all");
+     ksu_extension_register_all();
+ 
      if (ksu_late_loaded) {
          pr_info("late load mode, skipping kprobe hooks\n");
  
@@ -164,9 +222,17 @@ index 5941f2dc..7f015b45 100644
          ksu_stop_ksud_execve_hook();
          ksu_syscall_hook_manager_init();
  
-+        ksu_trace_step("throne-observer-wrapper");
++        ksu_trace_step("throne-tracker-init");
          ksu_throne_tracker_init();
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
++        ksu_trace_step("observer-init");
          ksu_observer_init();
++#else
++        /* 4.19 kit parity: the fsnotify observer is disabled; manager
++         * tracking works from the allowlist and ksud callbacks. */
++        pr_info("observer disabled on 4.19 (kit parity)\n");
++#endif
++        ksu_trace_step("file-wrapper-init");
          ksu_file_wrapper_init();
  
          ksu_boot_completed = true;
@@ -175,25 +241,20 @@ index 5941f2dc..7f015b45 100644
  
 +        ksu_trace_step("avc-spoof-late");
          ksu_avc_spoof_late_init();
-+        ksu_trace_step("features-forced");
++        ksu_trace_step("feature-apply-forced");
          ksu_feature_apply_forced();
++        ksu_trace_step("extension-apply-forced");
          ksu_extension_apply_forced();
  
--        if (!getenforce()) {
--            pr_info("Permissive SELinux, enforcing\n");
--            setenforce(true);
--        }
 +        /*
-+         * 4.19 vivo chain contract: the loader runs this module while
-+         * permissive and ksu-setup.sh restores enforcing afterwards
-+         * (keep_enforcing marker), exactly like the PA2170 kit flow.
-+         * Re-enforcing here would lock the kernel-domain script child
-+         * out of /data/local/tmp before it can run.
++         * Kit parity: re-enforce at the end of late-load init; the loader
++         * dropped SELinux to permissive to get us in.  ksu-setup.sh's
++         * keep_enforcing restore becomes a no-op afterwards.
 +         */
- 
-     } else {
-         ksu_syscall_hook_manager_init();
-@@ -225,6 +271,8 @@ int __init kernelsu_init(void)
+         if (!getenforce()) {
+             pr_info("Permissive SELinux, enforcing\n");
+             setenforce(true);
+@@ -225,16 +334,27 @@ int __init kernelsu_init(void)
          ksu_file_wrapper_init();
      }
  
@@ -201,8 +262,37 @@ index 5941f2dc..7f015b45 100644
 +
  #ifdef MODULE
  #ifndef CONFIG_KSU_DEBUG
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
++    /*
++     * 4.19 free_module() calls sysfs_remove_group() on the module kobject
++     * unconditionally, and kobject_del() has already set kobj->sd = NULL,
++     * so delete_module() panics in kernfs_find_ns().  Keep the node.
++     */
      kobject_del(&THIS_MODULE->mkobj.kobj);
-@@ -278,9 +326,13 @@ module_exit(kernelsu_exit);
+ #endif
++#endif
+ #endif
+     return 0;
+ }
+ 
+ void __exit kernelsu_exit(void)
+ {
++    remove_proc_entry("ksu_progress", NULL);
++
+     // Phase 1: Stop all hooks first to prevent new callbacks
+     ksu_syscall_hook_manager_exit();
+ 
+@@ -249,7 +369,9 @@ void __exit kernelsu_exit(void)
+     synchronize_rcu();
+ 
+     // Phase 2: Now safe to release data structures
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     ksu_observer_exit();
++#endif
+ 
+     ksu_throne_tracker_exit();
+ 
+@@ -278,9 +400,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
@@ -406,7 +496,7 @@ index 7e337abf..d4af75ce 100644
  
  struct umount_tw {
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index 9d4dd6ff..fce6b375 100644
+index 9d4dd6ff..ad282751 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -21,6 +21,8 @@
@@ -889,7 +979,14 @@ index 9d4dd6ff..fce6b375 100644
  
      context_write = &selinux_write_op[SEL_CONTEXT];
      pr_info("selinux_hide: context_write: 0x%lx [%pSb]\n", (unsigned long)*context_write, *context_write);
-@@ -687,7 +1087,11 @@ void ksu_selinux_hide_handle_second_stage()
+@@ -684,10 +1084,18 @@ static const struct ksu_feature_handler selinux_hide_handler = {
+ 
+ void ksu_selinux_hide_handle_second_stage()
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    /* 4.19 kit parity: feature disabled, see ksu_selinux_hide_init(). */
++    return;
++#endif
      initialize_fake_status();
      // https://github.com/torvalds/linux/blame/e8c2f9fdadee7cbc75134dc463c1e0d856d6e5c7/security/selinux/selinuxfs.c#L2014
      if (fake_status) {
@@ -901,10 +998,14 @@ index 9d4dd6ff..fce6b375 100644
      } else {
          pr_warn("selinux_hide: fake status need late initialization\n");
      }
-@@ -695,7 +1099,11 @@ void ksu_selinux_hide_handle_second_stage()
+@@ -695,7 +1103,15 @@ void ksu_selinux_hide_handle_second_stage()
  
  void ksu_selinux_hide_handle_post_fs_data()
  {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    /* 4.19 kit parity: feature disabled, see ksu_selinux_hide_init(). */
++    return;
++#endif
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
      static_key_disable(&fake_status_initialize_key.key);
 +#else
@@ -913,7 +1014,22 @@ index 9d4dd6ff..fce6b375 100644
      if (!fake_status) {
          pr_err("selinux_hide: fake status is not initialized after post-fs-data!\n");
      }
-@@ -731,7 +1139,11 @@ void __init ksu_selinux_hide_init()
+@@ -725,19 +1141,36 @@ static void hook_selinux_status_open()
+ 
+ void __init ksu_selinux_hide_init()
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    /* 4.19 kit parity: the enable path (backup/patch of the live policy)
++     * assumes the 5.7+ SELinux policy API, and initialize_fake_status() +
++     * hook_selinux_status_open() (patch_text on selinuxfs) are risky
++     * init-time work this kernel does not need.  The feature handler stays
++     * unregistered, so userspace cannot turn the feature on either. */
++    pr_info("selinux_hide disabled on 4.19 (kit parity)\n");
++    return;
++#endif
+     if (ksu_register_feature_handler(&selinux_hide_handler)) {
+         pr_err("Failed to register selinux_hide feature handler\n");
+     }
      if (ksu_late_loaded) {
          initialize_fake_status();
      } else {
@@ -925,7 +1041,17 @@ index 9d4dd6ff..fce6b375 100644
      }
      hook_selinux_status_open();
  }
-@@ -745,11 +1157,11 @@ void __exit ksu_selinux_hide_exit()
+ 
+ void __exit ksu_selinux_hide_exit()
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    /* 4.19 kit parity: nothing was registered or allocated. */
++    return;
++#endif
+     mutex_lock(&selinux_hide_mutex);
+     if (ksu_selinux_hide_running) {
+         ksu_selinux_hide_disable();
+@@ -745,15 +1178,19 @@ void __exit ksu_selinux_hide_exit()
      }
      mutex_unlock(&selinux_hide_mutex);
      ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
@@ -939,7 +1065,15 @@ index 9d4dd6ff..fce6b375 100644
  }
  
  void ksu_selinux_hide_drop_backup_if_unused()
-@@ -897,6 +1309,9 @@ static int security_context_to_sid_with_policy(struct selinux_policy *policy, co
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    /* 4.19 kit parity: feature disabled, see ksu_selinux_hide_init(). */
++    return;
++#endif
+     mutex_lock(&selinux_hide_mutex);
+     if (!ksu_selinux_hide_keep_backup && backup_sepolicy) {
+         pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
+@@ -897,6 +1334,9 @@ static int security_context_to_sid_with_policy(struct selinux_policy *policy, co
                                                 u32 *sid, u32 def_sid, gfp_t gfp_flags, u32 *orig_sid_p, int *orig_rc_p)
  {
      struct selinux_policy *orig_policy;
@@ -949,7 +1083,7 @@ index 9d4dd6ff..fce6b375 100644
      struct policydb *policydb, *orig_policydb;
      struct sidtab *sidtab, *orig_sidtab;
      char *scontext2;
-@@ -923,9 +1338,20 @@ retry:
+@@ -923,9 +1363,20 @@ retry:
      rcu_read_lock();
      policydb = &policy->policydb;
      sidtab = policy->sidtab;
@@ -970,7 +1104,7 @@ index 9d4dd6ff..fce6b375 100644
  
      // parse both policies together
      orig_rc = -EINVAL;
-@@ -935,7 +1361,11 @@ retry:
+@@ -935,7 +1386,11 @@ retry:
          goto out_unlock;
  
      // update backup sidtab first
@@ -982,7 +1116,7 @@ index 9d4dd6ff..fce6b375 100644
      context_destroy(&context);
      if (rc) {
          if (!orig_rc)
-@@ -950,7 +1380,11 @@ retry:
+@@ -950,7 +1405,11 @@ retry:
  
      // only sync valid contexts
      // sync to live sidtab
@@ -994,7 +1128,7 @@ index 9d4dd6ff..fce6b375 100644
      context_destroy(&orig_context);
      if (!orig_rc && orig_sid_p)
          *orig_sid_p = orig_sid;
-@@ -1058,6 +1492,9 @@ out:
+@@ -1058,6 +1517,9 @@ out:
  // parse once like security_context_to_sid(), -EAGAIN if the type mark is stale
  static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid)
  {
@@ -1004,7 +1138,7 @@ index 9d4dd6ff..fce6b375 100644
      struct selinux_policy *policy;
      struct context context;
      char *scontext2;
-@@ -1076,16 +1513,31 @@ static int security_context_to_sid_live(const char *scontext, u32 scontext_len,
+@@ -1076,16 +1538,31 @@ static int security_context_to_sid_live(const char *scontext, u32 scontext_len,
      *sid = SECSID_NULL;
  retry:
      rcu_read_lock();
@@ -1036,7 +1170,7 @@ index 9d4dd6ff..fce6b375 100644
      context_destroy(&context);
      if (rc == -ESTALE) {
          // retry after live policy reload
-@@ -1153,6 +1605,7 @@ static int context_struct_to_string(struct policydb *p, struct context *context,
+@@ -1153,6 +1630,7 @@ static int context_struct_to_string(struct policydb *p, struct context *context,
      return 0;
  }
  
@@ -1044,7 +1178,7 @@ index 9d4dd6ff..fce6b375 100644
  static int sidtab_entry_to_string(struct policydb *p, struct sidtab *sidtab, struct sidtab_entry *entry,
                                    char **scontext, u32 *scontext_len)
  {
-@@ -1166,13 +1619,18 @@ static int sidtab_entry_to_string(struct policydb *p, struct sidtab *sidtab, str
+@@ -1166,13 +1644,18 @@ static int sidtab_entry_to_string(struct policydb *p, struct sidtab *sidtab, str
          sidtab_sid2str_put(sidtab, entry, *scontext, *scontext_len);
      return rc;
  }
@@ -1063,7 +1197,7 @@ index 9d4dd6ff..fce6b375 100644
      int rc = 0;
  
      if (scontext)
-@@ -1185,6 +1643,7 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
+@@ -1185,6 +1668,7 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
      sidtab = policy->sidtab;
  
      // removed: force
@@ -1071,7 +1205,7 @@ index 9d4dd6ff..fce6b375 100644
      entry = sidtab_search_entry(sidtab, sid);
      if (!entry) {
          pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, sid);
-@@ -1194,6 +1653,17 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
+@@ -1194,6 +1678,17 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
      // removed: only_invalid
  
      rc = sidtab_entry_to_string(policydb, sidtab, entry, scontext, scontext_len);
@@ -1089,7 +1223,7 @@ index 9d4dd6ff..fce6b375 100644
  
  out_unlock:
      return rc;
-@@ -1228,13 +1698,21 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
+@@ -1228,13 +1723,21 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
      struct type_datum *target;
      u32 masked = 0;
  
@@ -1111,7 +1245,7 @@ index 9d4dd6ff..fce6b375 100644
      BUG_ON(!target);
  
      memset(&lo_avd, 0, sizeof(lo_avd));
-@@ -1479,8 +1957,15 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
+@@ -1479,8 +1982,15 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
       */
      avkey.target_class = tclass;
      avkey.specified = AVTAB_AV | AVTAB_XPERMS;
@@ -2759,6 +2893,32 @@ index 20bf5fff..b3cba3c5 100644
      cred->user = new_user;
  
      // v5.14+ added cred->ucounts, so we must refresh it after changing uid/user:
+diff --git a/kernel/runtime/boot_event.c b/kernel/runtime/boot_event.c
+index 2932a182..52739ce8 100644
+--- a/kernel/runtime/boot_event.c
++++ b/kernel/runtime/boot_event.c
+@@ -4,6 +4,7 @@
+ #include <linux/fs.h>
+ #include <linux/namei.h>
+ #include <linux/printk.h>
++#include <linux/version.h>
+ 
+ #include "policy/allowlist.h"
+ #include "policy/feature.h"
+@@ -31,7 +32,13 @@ void on_post_fs_data(void)
+ 
+     ksu_load_allow_list();
+     ksu_dynamic_manager_load();
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 6, 0)
+     ksu_observer_init();
++#else
++    /* 4.19 kit parity: the fsnotify observer is disabled; manager tracking
++     * works from the allowlist and ksud callbacks. */
++    pr_info("observer disabled on 4.19 (kit parity)\n");
++#endif
+     // Sanity check for safe mode only needs early-boot input samples.
+     ksu_stop_input_hook_runtime();
+     ksu_selinux_hide_handle_post_fs_data();
 diff --git a/kernel/runtime/ksud_integration.c b/kernel/runtime/ksud_integration.c
 index 2c1aae2c..d7676fb0 100644
 --- a/kernel/runtime/ksud_integration.c
@@ -3059,20 +3219,22 @@ index fe4cfd6b..cab49277 100644
      kvfree(payload);
  
 diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
-index e5dcc4d3..af35a4b3 100644
+index e5dcc4d3..d8f96ec1 100644
 --- a/kernel/selinux/selinux.c
 +++ b/kernel/selinux/selinux.c
-@@ -5,6 +5,9 @@
+@@ -5,6 +5,11 @@
  #include "linux/version.h"
  #include "klog.h" // IWYU pragma: keep
  #include "ksu.h"
 +#include "infra/kernel_syms.h"
 +#include <security.h>
++#include "linux/rcupdate.h"
++#include "ss/services.h" // struct selinux_ss: the policydb behind selinux_state
 +#include "util.h"
  
  /*
   * Cached SID values for frequently checked contexts.
-@@ -72,20 +75,21 @@ void setup_ksu_cred(void)
+@@ -72,25 +77,75 @@ void setup_ksu_cred(void)
  void setenforce(bool enforce)
  {
  #ifdef CONFIG_SECURITY_SELINUX_DEVELOP
@@ -3097,6 +3259,73 @@ index e5dcc4d3..af35a4b3 100644
  #else
      return true;
  #endif
+ }
+ 
++/*
++ * Late load only: undo the collateral damage of the loader's "disable
++ * SELinux" wide store.
++ *
++ * The loader clears `enforcing` by storing one 8-byte value over the start
++ * of struct selinux_state.  The first two bytes do what the exploit wants,
++ * but the remaining six land on checkreqprot, initialized and
++ * policycap[0..3] - and policycap[3] is ALWAYSNETWORK.  With that bit set,
++ * selinux_secmark_enabled() and selinux_peerlbl_enabled() return true, so
++ * the kernel starts checking every packet against the peer label.  This
++ * device has no NetLabel, no XFRM and no SECMARK rules, so that label is
++ * SECINITSID_UNLABED and nothing allows `unlabeled:packet { send }`; as
++ * soon as init restores enforcing every packet is dropped and the tablet
++ * has no network.
++ *
++ * selinuxfs reads the capability bits from the policy, not from here, so
++ * policy_capabilities/always_check_network keeps printing 0 and the
++ * corruption is invisible from userspace.  Re-deriving the runtime copy
++ * from the policydb is exactly what security_load_policycaps() does at
++ * policy load.
++ */
++void ksu_selinux_state_repair(void)
++{
++    struct selinux_state *state = ksu_selinux_state_ptr;
++    struct policydb *db;
++    unsigned int i;
++
++    if (!state || !state->ss) {
++        pr_warn("selinux_state unavailable, cannot repair it\n");
++        return;
++    }
++
++    rcu_read_lock();
++    db = &rcu_dereference(state->ss)->policydb;
++    for (i = 0; i < ARRAY_SIZE(state->policycap); i++)
++        state->policycap[i] = ebitmap_get_bit(&db->policycaps, i);
++    state->android_netlink_route = !!db->android_netlink_route;
++    state->android_netlink_getneigh = !!db->android_netlink_getneigh;
++    rcu_read_unlock();
++
++    state->checkreqprot = false;
++    state->initialized = true;
++
++    pr_info("selinux_state repaired: checkreqprot=%u initialized=%u caps=%u%u%u%u%u%u\n",
++            state->checkreqprot, state->initialized, state->policycap[0],
++            state->policycap[1], state->policycap[2], state->policycap[3],
++            state->policycap[4], state->policycap[5]);
++}
++
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0)
+ struct lsm_context {
+     char *context;
+diff --git a/kernel/selinux/selinux.h b/kernel/selinux/selinux.h
+index 3aa6a3f7..7eb9f1d2 100644
+--- a/kernel/selinux/selinux.h
++++ b/kernel/selinux/selinux.h
+@@ -20,6 +20,8 @@ void setenforce(bool);
+ 
+ bool getenforce();
+ 
++void ksu_selinux_state_repair(void);
++
+ void cache_sid(void);
+ 
+ bool is_task_ksu_domain(const struct cred *cred);
 diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
 index 54bc1b9b..a5f5f28d 100644
 --- a/kernel/selinux/sepolicy.c
