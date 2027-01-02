@@ -55,7 +55,7 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..dc09d2c3 100644
+index 5941f2dc..9443db89 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
 @@ -1,11 +1,17 @@
@@ -130,7 +130,7 @@ index 5941f2dc..dc09d2c3 100644
 + * the step to kmsg, and with init_trace=1 sleeps long enough that a
 + * host-side poller samples between steps.
 + */
-+static void ksu_trace_step(const char *step)
++void ksu_trace_step(const char *step)
 +{
 +    ksu_trace_n++;
 +    WRITE_ONCE(ksu_progress, ksu_trace_n);
@@ -2194,6 +2194,23 @@ index 65489fba..b0db782f 100644
 +struct task_struct *ksu_next_thread_safe(struct task_struct *p, struct task_struct *t);
 +
  #endif
+diff --git a/kernel/include/ksu.h b/kernel/include/ksu.h
+index 91ff02f1..9eb37ae1 100644
+--- a/kernel/include/ksu.h
++++ b/kernel/include/ksu.h
+@@ -16,6 +16,12 @@ extern bool ksu_bundled;
+ extern struct selinux_policy *backup_sepolicy;
+ extern bool ksu_no_custom_rc;
+ 
++// init.c breadcrumb tracer: prints the step to kmsg, publishes it to
++// /proc/ksu_progress, and with init_trace=1 sleeps long enough that a
++// host-side poller samples between steps. Exported for sub-step
++// tracing inside long init paths (e.g. track_throne).
++void ksu_trace_step(const char *step);
++
+ // SukiSU Nova kernel su version full strings
+ #ifndef KSU_VERSION_FULL
+ #define KSU_VERSION_FULL "v3.x-00000000@unknown"
 diff --git a/kernel/include/util.h b/kernel/include/util.h
 index f49c2860..aca2a714 100644
 --- a/kernel/include/util.h
@@ -3425,6 +3442,97 @@ index 4d48e8b6..b8513d6b 100644
 +    ksu_fsnotify_destroy_group(g);
      pr_info("observer exit done\n");
  }
+diff --git a/kernel/manager/throne_tracker.c b/kernel/manager/throne_tracker.c
+index 225bec02..e81c127a 100644
+--- a/kernel/manager/throne_tracker.c
++++ b/kernel/manager/throne_tracker.c
+@@ -242,13 +242,28 @@ static bool is_uid_exist(uid_t uid, char *package, void *data)
+ 
+ void track_throne(bool prune_only)
+ {
++    /*
++     * Run 33 died ~22ms into this function with the insmod task killed
++     * by a signal (kernel oops; this device has no pstore). Plain
++     * filp_open() runs may_open + security_file_open + fsnotify_open;
++     * every other file access in this module already goes through
++     * ksu_filp_open_nonotify() to skip that surface. Match that here
++     * and leave breadcrumbs so a repeat fault pins to an exact line
++     * via /proc/ksu_progress and kmsg.
++     */
++    ksu_trace_step("throne-enter");
+     mutex_lock(&throne_tracker_mutex);
+     const struct cred *old_cred = override_creds(ksu_cred);
+-    struct file *fp = filp_open(SYSTEM_PACKAGES_LIST_PATH, O_RDONLY, 0);
++    ksu_trace_step("throne-cred-override");
++    struct file *fp = ksu_filp_open_nonotify(SYSTEM_PACKAGES_LIST_PATH, O_RDONLY);
+     if (IS_ERR(fp)) {
+         pr_err("%s: open " SYSTEM_PACKAGES_LIST_PATH " failed: %ld\n", __func__, PTR_ERR(fp));
++        ksu_trace_step("throne-open-failed");
+         goto out_revert_cred;
+     }
++    pr_info("%s: opened " SYSTEM_PACKAGES_LIST_PATH " size: %lld\n", __func__,
++            (long long)i_size_read(fp->f_inode));
++    ksu_trace_step("throne-open-list");
+ 
+     struct list_head uid_list;
+     INIT_LIST_HEAD(&uid_list);
+@@ -257,10 +272,17 @@ void track_throne(bool prune_only)
+     loff_t pos = 0;
+     loff_t line_start = 0;
+     char buf[KSU_MAX_PACKAGE_NAME];
++    bool first_byte = true;
+     for (;;) {
+         ssize_t count = kernel_read(fp, &chr, sizeof(chr), &pos);
+         if (count != sizeof(chr))
+             break;
++        if (first_byte) {
++            first_byte = false;
++            ksu_trace_step("throne-first-byte");
++        } else if (!(pos & 0xffff)) {
++            pr_info("%s: read %lld bytes\n", __func__, (long long)pos);
++        }
+         if (chr != '\n')
+             continue;
+ 
+@@ -299,6 +321,7 @@ void track_throne(bool prune_only)
+         line_start = pos;
+     }
+     filp_close(fp, 0);
++    ksu_trace_step("throne-read-done");
+ 
+     // now update uid list
+     struct uid_data *np;
+@@ -346,6 +369,7 @@ void track_throne(bool prune_only)
+ 		 * is a static key, so it is patched out entirely when no
+ 		 * fallback implementation is registered.
+ 		 */
++		ksu_trace_step("throne-sig-fallback");
+ 		if (ksu_sig_fallback_run(&uid_list))
+ 			goto prune;
+ 
+@@ -379,12 +403,14 @@ void track_throne(bool prune_only)
+             }
+         }
+         pr_info("Searching manager " KSU_PACKAGE_NAME "...\n");
++        ksu_trace_step("throne-rescan");
+         search_manager("/data/app", 2, &uid_list);
+         pr_info("Search manager finished\n");
+     }
+ 
+ prune:
+     // then prune the allowlist
++    ksu_trace_step("throne-prune");
+     ksu_prune_allowlist(is_uid_exist, &uid_list);
+ out:
+     // free uid_list
+@@ -395,6 +421,7 @@ out:
+ out_revert_cred:
+     revert_creds(old_cred);
+     mutex_unlock(&throne_tracker_mutex);
++    ksu_trace_step("throne-done");
+ }
+ 
+ void __init ksu_throne_tracker_init()
 diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
 index 0aa3c5f6..ee74e6e0 100644
 --- a/kernel/policy/allowlist.c
