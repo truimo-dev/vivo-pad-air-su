@@ -55,7 +55,7 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..f02d4e2e 100644
+index 5941f2dc..abbb7ecc 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
 @@ -1,11 +1,17 @@
@@ -84,12 +84,22 @@ index 5941f2dc..f02d4e2e 100644
  #include "preinit/preinit.h"
  #include "extension/extension.h"
  
-@@ -101,9 +108,103 @@ module_param(spoof_release, charp, 0);
+@@ -101,9 +108,113 @@ module_param(spoof_release, charp, 0);
  static char *spoof_version = NULL;
  module_param(spoof_version, charp, 0);
  
 +static bool init_trace = false;
 +module_param(init_trace, bool, 0);
++
++/*
++ * Off by default: the first on-device success of the state repair
++ * (run 26, enabled by the TLB flush fix) hard-froze the box within
++ * ~100ms of the repair write landing, while the same repair failing
++ * -EFAULT under the pre-fix flush left the box stable through a full
++ * init (runs 18/19).  Enable explicitly with selinux_repair=1.
++ */
++static bool selinux_repair = false;
++module_param(selinux_repair, bool, 0);
 +
 +static int ksu_progress;
 +static int ksu_trace_n;
@@ -188,7 +198,7 @@ index 5941f2dc..f02d4e2e 100644
  
      pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
-@@ -149,7 +250,27 @@ int __init kernelsu_init(void)
+@@ -149,7 +260,33 @@ int __init kernelsu_init(void)
  
      pr_info("initializing symbol resolver\n");
      ksu_init_symbol_resolver();
@@ -200,23 +210,29 @@ index 5941f2dc..f02d4e2e 100644
 +        ksu_cred = NULL;
 +        return ret;
 +    }
-+
-+    if (ksu_late_loaded) {
-+        /*
-+         * The loader's "disable SELinux" wide store corrupts the
-+         * collateral fields of struct selinux_state (checkreqprot,
-+         * initialized, policycap[]); re-derive them from the live
-+         * policydb before anything runs under enforcing.
-+         */
-+        ksu_trace_step("selinux-state-repair");
-+        selinux_repaired = ksu_run_selinux_state_repair();
-+    }
  
++    if (ksu_late_loaded) {
++        if (selinux_repair) {
++            /*
++             * The loader's "disable SELinux" wide store corrupts the
++             * collateral fields of struct selinux_state (checkreqprot,
++             * initialized, policycap[]); re-derive them from the live
++             * policydb before anything runs under enforcing.
++             */
++            ksu_trace_step("selinux-state-repair");
++            selinux_repaired = ksu_run_selinux_state_repair();
++        } else {
++            /* Timestamp the skip: run 26 froze right where the
++             * repair would have started. */
++            pr_info("selinux state repair skipped (selinux_repair=0)\n");
++        }
++    }
++
 +    ksu_trace_step("selinux-inode-init");
      ret = ksu_selinux_inode_init();
      if (ret) {
          put_cred(ksu_cred);
-@@ -161,54 +282,101 @@ int __init kernelsu_init(void)
+@@ -161,54 +298,101 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -320,7 +336,7 @@ index 5941f2dc..f02d4e2e 100644
          }
  
      } else {
-@@ -225,16 +393,27 @@ int __init kernelsu_init(void)
+@@ -225,16 +409,27 @@ int __init kernelsu_init(void)
          ksu_file_wrapper_init();
      }
  
@@ -348,7 +364,7 @@ index 5941f2dc..f02d4e2e 100644
      // Phase 1: Stop all hooks first to prevent new callbacks
      ksu_syscall_hook_manager_exit();
  
-@@ -249,7 +428,9 @@ void __exit kernelsu_exit(void)
+@@ -249,7 +444,9 @@ void __exit kernelsu_exit(void)
      synchronize_rcu();
  
      // Phase 2: Now safe to release data structures
@@ -358,7 +374,7 @@ index 5941f2dc..f02d4e2e 100644
  
      ksu_throne_tracker_exit();
  
-@@ -278,9 +459,13 @@ module_exit(kernelsu_exit);
+@@ -278,9 +475,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
