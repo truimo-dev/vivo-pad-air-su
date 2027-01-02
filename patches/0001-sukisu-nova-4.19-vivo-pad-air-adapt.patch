@@ -55,10 +55,10 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..9443db89 100644
+index 5941f2dc..8d875b11 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
-@@ -1,11 +1,17 @@
+@@ -1,15 +1,22 @@
  #include <linux/export.h>
  #include <linux/fs.h>
  #include <linux/kobject.h>
@@ -76,7 +76,12 @@ index 5941f2dc..9443db89 100644
  
  #include "policy/allowlist.h"
  #include "policy/app_profile.h"
-@@ -31,6 +37,7 @@
+ #include "policy/feature.h"
++#include "policy/uid_policy.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "manager/manager_observer.h"
+ #include "manager/throne_tracker.h"
+@@ -31,6 +38,7 @@
  #include "feature/shell_su_adb_only.h"
  #include "feature/module_blacklist.h"
  #include "infra/symbol_resolver.h"
@@ -84,7 +89,17 @@ index 5941f2dc..9443db89 100644
  #include "preinit/preinit.h"
  #include "extension/extension.h"
  
-@@ -101,9 +108,113 @@ module_param(spoof_release, charp, 0);
+@@ -79,6 +87,9 @@ __attribute__((naked)) int __init kernelsu_init_early(void)
+ 
+ struct cred *ksu_cred;
+ bool ksu_late_loaded;
++/* Set at init-done: gates the init-time notify skip and the sys_enter
++ * canary (run-34 policy_wait corruption post-mortem). */
++bool ksu_init_done;
+ 
+ #ifdef CONFIG_KSU_DEBUG
+ bool allow_shell = true;
+@@ -101,9 +112,118 @@ module_param(spoof_release, charp, 0);
  static char *spoof_version = NULL;
  module_param(spoof_version, charp, 0);
  
@@ -134,7 +149,12 @@ index 5941f2dc..9443db89 100644
 +{
 +    ksu_trace_n++;
 +    WRITE_ONCE(ksu_progress, ksu_trace_n);
-+    pr_info("ksu init: %d %s\n", ksu_trace_n, step);
++    /* wait= is the policy_wait.head.next canary: the queue is empty
++     * for the whole init, so this must stay the self-link address;
++     * any other value names the exact step where the run-34-style
++     * corruption appeared. */
++    pr_info("ksu init: %d %s wait=0x%lx\n", ksu_trace_n, step,
++            ksu_uid_policy_wait_head_next());
 +    if (init_trace)
 +        msleep(1500);
 +}
@@ -198,7 +218,7 @@ index 5941f2dc..9443db89 100644
  
      pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
-@@ -141,19 +252,67 @@ int __init kernelsu_init(void)
+@@ -141,19 +261,67 @@ int __init kernelsu_init(void)
          pr_alert("shell is allowed at init!");
      }
  
@@ -268,7 +288,7 @@ index 5941f2dc..9443db89 100644
          return ret;
      }
  
-@@ -161,54 +320,101 @@ int __init kernelsu_init(void)
+@@ -161,54 +329,101 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -372,10 +392,14 @@ index 5941f2dc..9443db89 100644
          }
  
      } else {
-@@ -225,16 +431,27 @@ int __init kernelsu_init(void)
+@@ -225,16 +440,31 @@ int __init kernelsu_init(void)
          ksu_file_wrapper_init();
      }
  
++    /* Repair a corrupted policy_wait head before the module goes live;
++     * no reader can be linked yet (see ksu_uid_policy_notify). */
++    ksu_uid_policy_repair_wait_head();
++    WRITE_ONCE(ksu_init_done, true);
 +    ksu_trace_step("init-done");
 +
  #ifdef MODULE
@@ -400,7 +424,7 @@ index 5941f2dc..9443db89 100644
      // Phase 1: Stop all hooks first to prevent new callbacks
      ksu_syscall_hook_manager_exit();
  
-@@ -249,7 +466,9 @@ void __exit kernelsu_exit(void)
+@@ -249,7 +479,9 @@ void __exit kernelsu_exit(void)
      synchronize_rcu();
  
      // Phase 2: Now safe to release data structures
@@ -410,7 +434,7 @@ index 5941f2dc..9443db89 100644
  
      ksu_throne_tracker_exit();
  
-@@ -278,9 +497,13 @@ module_exit(kernelsu_exit);
+@@ -278,9 +510,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
@@ -1943,7 +1967,7 @@ index 4598c6bc..52f93f40 100644
      }
  
 diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
-index 75f02309..d6499d01 100644
+index 75f02309..e887031a 100644
 --- a/kernel/hook/syscall_hook_manager.c
 +++ b/kernel/hook/syscall_hook_manager.c
 @@ -1,5 +1,6 @@
@@ -1961,7 +1985,28 @@ index 75f02309..d6499d01 100644
  #include "infra/symbol_resolver.h"
  #include "klog.h" // IWYU pragma: keep
  #include "hook/syscall_hook_manager.h"
-@@ -220,7 +222,13 @@ static void __init ksu_register_sys_enter(void)
+@@ -19,6 +21,7 @@
+ #include "hook/setuid_hook.h"
+ #include "hook/syscall_hook.h"
+ #include "hook/syscall_event_bridge.h"
++#include "policy/uid_policy.h"
+ #if defined(__riscv)
+ #include "hook/riscv64/syscall_regs.h"
+ #endif
+@@ -27,6 +30,12 @@
+ // sys_enter handler: redirect hooked syscalls to the dispatcher
+ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
+ {
++    /* Run-35 canary: while init runs, watch policy_wait.head on every
++     * syscall entry (before any task filtering) so the first task that
++     * observes the run-34-style corruption gets logged. */
++    if (!READ_ONCE(ksu_init_done))
++        ksu_uid_policy_canary("sys-enter", id);
++
+     if (!ksu_task_marked(current))
+         return;
+ 
+@@ -220,7 +229,13 @@ static void __init ksu_register_sys_enter(void)
  
      init_tp_probes();
      ksu_mark_running_process();
@@ -1976,7 +2021,7 @@ index 75f02309..d6499d01 100644
      if (ret) {
          pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
          remove_tp_probes();
-@@ -259,7 +267,7 @@ void __exit ksu_syscall_hook_manager_exit(void)
+@@ -259,7 +274,7 @@ void __exit ksu_syscall_hook_manager_exit(void)
  #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
      if (sys_enter_registered) {
          remove_tp_probes();
@@ -3648,6 +3693,111 @@ index 20bf5fff..3f5d50ff 100644
          ksu_mark_task(t, true);
      }
      rcu_read_unlock();
+diff --git a/kernel/policy/uid_policy.c b/kernel/policy/uid_policy.c
+index bbbc9605..762d1c7c 100644
+--- a/kernel/policy/uid_policy.c
++++ b/kernel/policy/uid_policy.c
+@@ -6,9 +6,12 @@
+ #include <linux/limits.h>
+ #include <linux/mm.h>
+ #include <linux/poll.h>
++#include <linux/printk.h>
++#include <linux/sched.h>
+ #include <linux/slab.h>
+ #include <linux/uaccess.h>
+ 
++#include "klog.h" // IWYU pragma: keep
+ #include "policy/allowlist.h"
+ #include "policy/uid_policy.h"
+ #include "uapi/supercall.h"
+@@ -17,6 +20,54 @@ DEFINE_MUTEX(ksu_uid_policy_mutex);
+ static atomic64_t policy_generation = ATOMIC64_INIT(1);
+ static DECLARE_WAIT_QUEUE_HEAD(policy_wait);
+ 
++static atomic_t policy_wait_tripped = ATOMIC_INIT(0);
++
++/* Run-34 post-mortem: an unknown writer zeroed bits [31:16] of
++ * policy_wait.head.next during init and the first wake_up() oopsed.
++ * Until init completes the queue is provably empty (an eventfd needs
++ * the manager_or_root ioctl and the only root task is the loader,
++ * blocked in finit_module), so the self-link is the only intact value.
++ */
++static bool policy_wait_intact(void)
++{
++    return READ_ONCE(policy_wait.head.next) == &policy_wait.head &&
++           READ_ONCE(policy_wait.head.prev) == &policy_wait.head;
++}
++
++unsigned long ksu_uid_policy_wait_head_next(void)
++{
++    return (unsigned long)READ_ONCE(policy_wait.head.next);
++}
++
++/* Called from the sys_enter probe on every syscall while init runs:
++ * log the first sighting of damage, with the observing task as
++ * witness, to bisect the corrupting write between trace steps. */
++void ksu_uid_policy_canary(const char *where, long detail)
++{
++    if (policy_wait_intact())
++        return;
++    if (atomic_xchg(&policy_wait_tripped, 1))
++        return;
++    pr_err("policy_wait corrupted at %s detail=%ld: next=0x%lx prev=0x%lx comm=%s pid=%d\n",
++           where, detail, (unsigned long)READ_ONCE(policy_wait.head.next),
++           (unsigned long)READ_ONCE(policy_wait.head.prev), current->comm,
++           task_pid_nr(current));
++}
++
++/* Last line of defense at init-done: restore the empty queue so the
++ * post-init wake_up()/add_wait_queue() paths can never fault on the
++ * corrupted head.  Safe only because no reader can be linked yet. */
++void ksu_uid_policy_repair_wait_head(void)
++{
++    if (policy_wait_intact())
++        return;
++    pr_err("policy_wait head corrupted: next=0x%lx prev=0x%lx; repairing to empty\n",
++           (unsigned long)READ_ONCE(policy_wait.head.next),
++           (unsigned long)READ_ONCE(policy_wait.head.prev));
++    WRITE_ONCE(policy_wait.head.next, &policy_wait.head);
++    WRITE_ONCE(policy_wait.head.prev, &policy_wait.head);
++}
++
+ struct uid_policy_reader {
+     struct mutex read_mutex;
+     atomic64_t generation;
+@@ -35,6 +86,13 @@ void ksu_uid_policy_changed(void)
+ 
+ void ksu_uid_policy_notify(void)
+ {
++    /* No eventfd can exist before init completes, so no reader can be
++     * waiting; skipping the wake_up during init also keeps it away
++     * from a possibly corrupted head (run-34 oops).  The generation
++     * counter still advances for snapshot readers. */
++    if (!READ_ONCE(ksu_init_done))
++        return;
++
+     wake_up_interruptible_poll(&policy_wait, EPOLLIN | EPOLLRDNORM);
+ }
+ 
+diff --git a/kernel/policy/uid_policy.h b/kernel/policy/uid_policy.h
+index 8824a492..34811c40 100644
+--- a/kernel/policy/uid_policy.h
++++ b/kernel/policy/uid_policy.h
+@@ -13,6 +13,14 @@ u64 ksu_uid_policy_generation(void);
+ void ksu_uid_policy_changed(void);
+ void ksu_uid_policy_notify(void);
+ 
++/* Run-35 canary after the run-34 policy_wait corruption oops. */
++unsigned long ksu_uid_policy_wait_head_next(void);
++void ksu_uid_policy_canary(const char *where, long detail);
++void ksu_uid_policy_repair_wait_head(void);
++
++/* Set by core/init.c at init-done; gates the init-time notify skip. */
++extern bool ksu_init_done;
++
+ int ksu_uid_policy_get_snapshot(void __user *arg);
+ int ksu_uid_policy_get_event_fd(void __user *arg);
+ 
 diff --git a/kernel/runtime/boot_event.c b/kernel/runtime/boot_event.c
 index 2932a182..52739ce8 100644
 --- a/kernel/runtime/boot_event.c
