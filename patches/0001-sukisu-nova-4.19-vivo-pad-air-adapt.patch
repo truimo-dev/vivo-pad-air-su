@@ -1,16 +1,17 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index 3d4c6354..fda45265 100644
+index 3d4c6354..59b859d2 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
-@@ -27,6 +27,7 @@ kernelsu-objs += infra/event_queue.o
+@@ -27,6 +27,8 @@ kernelsu-objs += infra/event_queue.o
  kernelsu-objs += infra/seccomp_cache.o
  kernelsu-objs += infra/su_mount_ns.o
  kernelsu-objs += infra/symbol_resolver.o
 +kernelsu-objs += infra/kernel_syms.o
++kernelsu-objs += infra/canary_monitor.o
  
  ifneq ($(CONFIG_KSU_DISABLE_MANAGER),y)
  kernelsu-objs += manager/apk_sign.o
-@@ -173,7 +174,15 @@ $(warning -- KernelSU: $(KSU_UAPI_INC) not found, preinit disabled)
+@@ -173,7 +175,15 @@ $(warning -- KernelSU: $(KSU_UAPI_INC) not found, preinit disabled)
  ccflags-y += -DKSU_NO_PREINIT
  endif
  
@@ -26,7 +27,7 @@ index 3d4c6354..fda45265 100644
  
  MDIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
  
-@@ -201,8 +210,8 @@ git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=
+@@ -201,8 +211,8 @@ git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=
  $(shell cd $(KSU_SRC) 2>/dev/null && [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow 2>/dev/null)
  
  RELEASE_API_BASE := https://git.nya.shirkneko.top:20003/api/v1/repos/$(REPO_OWNER)/$(REPO_NAME)
@@ -55,7 +56,7 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..50cbf909 100644
+index 5941f2dc..56f5a2e1 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
 @@ -1,15 +1,22 @@
@@ -81,7 +82,15 @@ index 5941f2dc..50cbf909 100644
  #include "klog.h" // IWYU pragma: keep
  #include "manager/manager_observer.h"
  #include "manager/throne_tracker.h"
-@@ -31,6 +38,7 @@
+@@ -22,6 +29,7 @@
+ #include "supercall/supercall.h"
+ #include "ksu.h"
+ #include "infra/file_wrapper.h"
++#include "infra/canary_monitor.h"
+ #include "selinux/selinux.h"
+ #include "hook/syscall_hook.h"
+ #include "feature/adb_root.h"
+@@ -31,6 +39,7 @@
  #include "feature/shell_su_adb_only.h"
  #include "feature/module_blacklist.h"
  #include "infra/symbol_resolver.h"
@@ -89,7 +98,7 @@ index 5941f2dc..50cbf909 100644
  #include "preinit/preinit.h"
  #include "extension/extension.h"
  
-@@ -79,6 +87,9 @@ __attribute__((naked)) int __init kernelsu_init_early(void)
+@@ -79,6 +88,9 @@ __attribute__((naked)) int __init kernelsu_init_early(void)
  
  struct cred *ksu_cred;
  bool ksu_late_loaded;
@@ -99,7 +108,7 @@ index 5941f2dc..50cbf909 100644
  
  #ifdef CONFIG_KSU_DEBUG
  bool allow_shell = true;
-@@ -101,9 +112,131 @@ module_param(spoof_release, charp, 0);
+@@ -101,9 +113,137 @@ module_param(spoof_release, charp, 0);
  static char *spoof_version = NULL;
  module_param(spoof_version, charp, 0);
  
@@ -148,7 +157,7 @@ index 5941f2dc..50cbf909 100644
 + */
 +void ksu_trace_step(const char *step)
 +{
-+    unsigned int pde_w0 = 0, pde_w4 = 0;
++    unsigned int pde_w[8] = { 0 };
 +
 +    ksu_trace_n++;
 +    WRITE_ONCE(ksu_progress, ksu_trace_n);
@@ -156,18 +165,20 @@ index 5941f2dc..50cbf909 100644
 +     * for the whole init, so this must stay the self-link address;
 +     * any other value names the exact step where the run-34-style
 +     * corruption appeared. */
-+    /* pde0=/pde4= dump the first 8 bytes of the ksu_progress
-+     * proc_dir_entry (the struct is opaque to modules): run 36 read
-+     * a u16 at PDE+4 expecting mode 0444=0x124 and got 0x1 (nlink),
-+     * so the field order is unknown; both words locate 0x124
-+     * wherever it lives and catch the run-35 strike-3 zeroing
-+     * anywhere in that window. */
++    /* pde32= dumps the first 32 bytes of the ksu_progress
++     * proc_dir_entry as 8 u32s (the struct is opaque to modules):
++     * run 37 proved mode 0444 lives beyond +8 and +4 is the lookup
++     * refcount, so the whole window is dumped per step; the mode's
++     * actual offset is located once by the canary monitor at start. */
 +    if (ksu_progress_pde) {
-+        pde_w0 = *(unsigned int *)((char *)ksu_progress_pde + 0);
-+        pde_w4 = *(unsigned int *)((char *)ksu_progress_pde + 4);
++        int i;
++
++        for (i = 0; i < 8; i++)
++            pde_w[i] = *(unsigned int *)((char *)ksu_progress_pde + 4 * i);
 +    }
-+    pr_info("ksu init: %d %s wait=0x%lx pde0=0x%x pde4=0x%x\n", ksu_trace_n, step,
-+            ksu_uid_policy_wait_head_next(), pde_w0, pde_w4);
++    pr_info("ksu init: %d %s wait=0x%lx pde32=0x%x,0x%x,0x%x,0x%x,0x%x,0x%x,0x%x,0x%x\n",
++            ksu_trace_n, step, ksu_uid_policy_wait_head_next(), pde_w[0], pde_w[1], pde_w[2],
++            pde_w[3], pde_w[4], pde_w[5], pde_w[6], pde_w[7]);
 +    if (init_trace)
 +        msleep(1500);
 +}
@@ -227,11 +238,15 @@ index 5941f2dc..50cbf909 100644
 +     * root-only on this device and there is no pstore, so this is the only
 +     * hang locator that survives a loader-induced hard reset. */
 +    ksu_progress_pde = proc_create("ksu_progress", 0444, NULL, &ksu_prog_fops);
++    /* v10 corruption-writer hunt: 10 Hz sampler over the policy_wait
++     * canaries and the PDE mode field (the v9 guards own policy_wait
++     * itself; this only observes, plus repairs the mode zeroing). */
++    ksu_canary_monitor_start(ksu_progress_pde);
 +    ksu_trace_step("proc-channel-up");
  
      pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
-@@ -141,19 +274,67 @@ int __init kernelsu_init(void)
+@@ -141,19 +281,71 @@ int __init kernelsu_init(void)
          pr_alert("shell is allowed at init!");
      }
  
@@ -247,6 +262,7 @@ index 5941f2dc..50cbf909 100644
 +    ret = ksu_kernel_syms_init();
 +    if (ret) {
 +        pr_err("kernel symbol registry init failed: %d\n", ret);
++        ksu_canary_monitor_stop();
 +        remove_proc_entry("ksu_progress", NULL);
 +        return ret;
 +    }
@@ -262,6 +278,7 @@ index 5941f2dc..50cbf909 100644
 +    ret = ksu_verify_task_layout();
 +    if (ret) {
 +        pr_err("task_struct layout self-test failed; aborting load\n");
++        ksu_canary_monitor_stop();
 +        remove_proc_entry("ksu_progress", NULL);
 +        return ret;
 +    }
@@ -269,6 +286,7 @@ index 5941f2dc..50cbf909 100644
      ksu_cred = prepare_creds();
      if (!ksu_cred) {
          pr_err("prepare cred failed!\n");
++        ksu_canary_monitor_stop();
 +        remove_proc_entry("ksu_progress", NULL);
          return -ENOSYS;
      }
@@ -297,11 +315,12 @@ index 5941f2dc..50cbf909 100644
      if (ret) {
          put_cred(ksu_cred);
          ksu_cred = NULL;
++        ksu_canary_monitor_stop();
 +        remove_proc_entry("ksu_progress", NULL);
          return ret;
      }
  
-@@ -161,54 +342,101 @@ int __init kernelsu_init(void)
+@@ -161,54 +353,101 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -405,7 +424,7 @@ index 5941f2dc..50cbf909 100644
          }
  
      } else {
-@@ -225,16 +453,31 @@ int __init kernelsu_init(void)
+@@ -225,16 +464,33 @@ int __init kernelsu_init(void)
          ksu_file_wrapper_init();
      }
  
@@ -432,12 +451,14 @@ index 5941f2dc..50cbf909 100644
  
  void __exit kernelsu_exit(void)
  {
++    /* First: stop the sampler before the PDE it watches is freed. */
++    ksu_canary_monitor_stop();
 +    remove_proc_entry("ksu_progress", NULL);
 +
      // Phase 1: Stop all hooks first to prevent new callbacks
      ksu_syscall_hook_manager_exit();
  
-@@ -249,7 +492,9 @@ void __exit kernelsu_exit(void)
+@@ -249,7 +505,9 @@ void __exit kernelsu_exit(void)
      synchronize_rcu();
  
      // Phase 2: Now safe to release data structures
@@ -447,7 +468,7 @@ index 5941f2dc..50cbf909 100644
  
      ksu_throne_tracker_exit();
  
-@@ -278,9 +523,13 @@ module_exit(kernelsu_exit);
+@@ -278,9 +536,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
@@ -2348,6 +2369,171 @@ index f49c2860..aca2a714 100644
  #endif
  
  #endif
+diff --git a/kernel/infra/canary_monitor.c b/kernel/infra/canary_monitor.c
+new file mode 100644
+index 00000000..b3722fc6
+--- /dev/null
++++ b/kernel/infra/canary_monitor.c
+@@ -0,0 +1,137 @@
++#include <linux/delay.h>
++#include <linux/kthread.h>
++#include <linux/proc_fs.h>
++#include <linux/sched.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++#include "klog.h" // IWYU pragma: keep
++#include "policy/uid_policy.h"
++
++#include "infra/canary_monitor.h"
++
++#define CANARY_PERIOD_MS 100
++#define PDE_SCAN_BYTES 64
++
++static struct task_struct *canary_task;
++static struct proc_dir_entry *canary_pde;
++static int pde_mode_off = -1;
++static u16 pde_mode_expected;
++
++static void canary_change(const char *what, u64 old, u64 new)
++{
++    pr_err("canary: %s 0x%llx -> 0x%llx\n", what, old, new);
++}
++
++/* vivo's proc_dir_entry is opaque to modules and diverges from
++ * mainline: run 37 proved mode 0444 lives beyond the first 8 bytes
++ * (word 0 stuck at 0, +4 is the lookup refcount).  The entry was just
++ * created with mode 0444, so locate the creation mode among the first
++ * PDE_SCAN_BYTES and remember where it lives: the sampler watches that
++ * u16 and restores it after a run-37-style zeroing, which left
++ * /proc/ksu_progress EACCES for the rest of the capture. */
++static void canary_scan_pde(struct proc_dir_entry *pde)
++{
++    int i, hits = 0, off = -1;
++    u16 expected = 0;
++    u32 w[PDE_SCAN_BYTES / 4];
++
++    for (i = 0; i < PDE_SCAN_BYTES / 4; i++)
++        w[i] = *(const u32 *)((const char *)pde + 4 * i);
++    pr_info("canary: pde[0..%d]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++            PDE_SCAN_BYTES - 1, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10],
++            w[11], w[12], w[13], w[14], w[15]);
++
++    for (i = 0; i < PDE_SCAN_BYTES / 2; i++) {
++        u16 v = *(const u16 *)((const char *)pde + 2 * i);
++
++        if (v == 0x0124 || v == 0x8124) {
++            pr_info("canary: pde mode candidate 0x%x at +%d\n", v, 2 * i);
++            hits++;
++            off = 2 * i;
++            expected = v;
++        }
++    }
++    if (hits == 1) {
++        pde_mode_off = off;
++        pde_mode_expected = expected;
++        pr_info("canary: pde mode at +%d (0x%x); watch+repair armed\n", off, expected);
++    } else {
++        pr_err("canary: pde mode not uniquely located (%d hits); watch only\n", hits);
++    }
++}
++
++static int canary_thread(void *unused)
++{
++    struct ksu_canary_sample last, cur;
++    u16 last_mode = pde_mode_off >= 0 ? pde_mode_expected : 0;
++    int i;
++
++    /* Seed with the expected state: the pads carry their loader-time
++     * magics; the wait head starts from a zero seed so the first
++     * sample records the healthy self-link (monitor liveness proof). */
++    memset(&last, 0, sizeof(last));
++    for (i = 0; i < KSU_CANARY_PADS; i++) {
++        last.pad_lo[i] = KSU_CANARY_PAD_LO(i);
++        last.pad_hi[i] = KSU_CANARY_PAD_HI(i);
++    }
++
++    while (!kthread_should_stop()) {
++        ksu_uid_policy_canary_sample(&cur);
++
++        if (cur.wait_next != last.wait_next)
++            canary_change("wait.next", last.wait_next, cur.wait_next);
++        if (cur.wait_prev != last.wait_prev)
++            canary_change("wait.prev", last.wait_prev, cur.wait_prev);
++        for (i = 0; i < KSU_CANARY_PADS; i++) {
++            if (cur.pad_lo[i] != last.pad_lo[i])
++                pr_err("canary: pad_lo[%d] 0x%llx -> 0x%llx\n", i, last.pad_lo[i], cur.pad_lo[i]);
++            if (cur.pad_hi[i] != last.pad_hi[i])
++                pr_err("canary: pad_hi[%d] 0x%llx -> 0x%llx\n", i, last.pad_hi[i], cur.pad_hi[i]);
++        }
++        last = cur;
++
++        if (pde_mode_off >= 0) {
++            u16 mode = READ_ONCE(*(u16 *)((char *)canary_pde + pde_mode_off));
++
++            if (mode != last_mode) {
++                if (mode == 0 && last_mode == pde_mode_expected) {
++                    WRITE_ONCE(*(u16 *)((char *)canary_pde + pde_mode_off), pde_mode_expected);
++                    pr_err("canary: pde mode zeroed; repaired to 0x%x\n", pde_mode_expected);
++                    mode = pde_mode_expected;
++                } else {
++                    pr_info("canary: pde mode 0x%x -> 0x%x\n", last_mode, mode);
++                }
++                last_mode = mode;
++            }
++        }
++
++        msleep(CANARY_PERIOD_MS);
++    }
++    return 0;
++}
++
++int ksu_canary_monitor_start(struct proc_dir_entry *pde)
++{
++    int ret;
++
++    canary_pde = pde;
++    canary_scan_pde(pde);
++
++    canary_task = kthread_run(canary_thread, NULL, "ksu_canary");
++    if (IS_ERR(canary_task)) {
++        ret = PTR_ERR(canary_task);
++        pr_err("canary: monitor thread failed: %d\n", ret);
++        canary_task = NULL;
++        return ret;
++    }
++    return 0;
++}
++
++void ksu_canary_monitor_stop(void)
++{
++    if (canary_task) {
++        kthread_stop(canary_task);
++        canary_task = NULL;
++    }
++}
+diff --git a/kernel/infra/canary_monitor.h b/kernel/infra/canary_monitor.h
+new file mode 100644
+index 00000000..3922936c
+--- /dev/null
++++ b/kernel/infra/canary_monitor.h
+@@ -0,0 +1,16 @@
++#ifndef KSU_CANARY_MONITOR_H
++#define KSU_CANARY_MONITOR_H
++
++#include <linux/proc_fs.h>
++
++/*
++ * v10 hunt instrumentation: a 10 Hz sampler that pins corruption-writer
++ * strikes to ~100 ms (runs 34/35/37: two strikes per run, windows so far
++ * only bounded to 1.5 s / 200 ms) and restores the PDE mode after the
++ * run-37 strike-2 zeroing that left /proc/ksu_progress EACCES for the
++ * rest of the capture.
++ */
++int ksu_canary_monitor_start(struct proc_dir_entry *pde);
++void ksu_canary_monitor_stop(void);
++
++#endif // KSU_CANARY_MONITOR_H
 diff --git a/kernel/infra/file_wrapper.c b/kernel/infra/file_wrapper.c
 index 795d94da..3f0bba07 100644
 --- a/kernel/infra/file_wrapper.c
@@ -3707,10 +3893,10 @@ index 20bf5fff..3f5d50ff 100644
      }
      rcu_read_unlock();
 diff --git a/kernel/policy/uid_policy.c b/kernel/policy/uid_policy.c
-index bbbc9605..45b5b2d0 100644
+index bbbc9605..6468066e 100644
 --- a/kernel/policy/uid_policy.c
 +++ b/kernel/policy/uid_policy.c
-@@ -6,9 +6,13 @@
+@@ -6,16 +6,111 @@
  #include <linux/limits.h>
  #include <linux/mm.h>
  #include <linux/poll.h>
@@ -3724,10 +3910,22 @@ index bbbc9605..45b5b2d0 100644
  #include "policy/allowlist.h"
  #include "policy/uid_policy.h"
  #include "uapi/supercall.h"
-@@ -17,6 +21,74 @@ DEFINE_MUTEX(ksu_uid_policy_mutex);
- static atomic64_t policy_generation = ATOMIC64_INIT(1);
- static DECLARE_WAIT_QUEUE_HEAD(policy_wait);
  
+ DEFINE_MUTEX(ksu_uid_policy_mutex);
+ static atomic64_t policy_generation = ATOMIC64_INIT(1);
++/* v10: blast-radius canaries bracketing policy_wait.  The writer's
++ * signature is a u16 zero at head.next+2 (runs 34/35/37); if the write
++ * is targeted these stay untouched, if it is a region spray the
++ * per-index magics record the stride.  Initialized so they share
++ * policy_wait's .data section and stay adjacent in practice. */
++static u64 canary_pad_lo[KSU_CANARY_PADS] = {
++    KSU_CANARY_PAD_LO(0), KSU_CANARY_PAD_LO(1), KSU_CANARY_PAD_LO(2), KSU_CANARY_PAD_LO(3),
++};
+ static DECLARE_WAIT_QUEUE_HEAD(policy_wait);
++static u64 canary_pad_hi[KSU_CANARY_PADS] = {
++    KSU_CANARY_PAD_HI(0), KSU_CANARY_PAD_HI(1), KSU_CANARY_PAD_HI(2), KSU_CANARY_PAD_HI(3),
++};
++
 +static atomic_t policy_wait_tripped = ATOMIC_INIT(0);
 +
 +/* Run-34 post-mortem: an unknown writer zeroed bits [31:16] of
@@ -3745,6 +3943,18 @@ index bbbc9605..45b5b2d0 100644
 +unsigned long ksu_uid_policy_wait_head_next(void)
 +{
 +    return (unsigned long)READ_ONCE(policy_wait.head.next);
++}
++
++void ksu_uid_policy_canary_sample(struct ksu_canary_sample *out)
++{
++    int i;
++
++    out->wait_next = (unsigned long)READ_ONCE(policy_wait.head.next);
++    out->wait_prev = (unsigned long)READ_ONCE(policy_wait.head.prev);
++    for (i = 0; i < KSU_CANARY_PADS; i++) {
++        out->pad_lo[i] = READ_ONCE(canary_pad_lo[i]);
++        out->pad_hi[i] = READ_ONCE(canary_pad_hi[i]);
++    }
 +}
 +
 +/* Called from the sys_enter probe on every syscall while init runs:
@@ -3795,11 +4005,10 @@ index bbbc9605..45b5b2d0 100644
 +    WRITE_ONCE(policy_wait.head.next, &policy_wait.head);
 +    WRITE_ONCE(policy_wait.head.prev, &policy_wait.head);
 +}
-+
+ 
  struct uid_policy_reader {
      struct mutex read_mutex;
-     atomic64_t generation;
-@@ -35,7 +107,39 @@ void ksu_uid_policy_changed(void)
+@@ -35,7 +130,39 @@ void ksu_uid_policy_changed(void)
  
  void ksu_uid_policy_notify(void)
  {
@@ -3840,7 +4049,7 @@ index bbbc9605..45b5b2d0 100644
  }
  
  int ksu_uid_policy_get_snapshot(void __user *arg)
-@@ -98,6 +202,7 @@ static ssize_t uid_policy_read(struct file *file, char __user *buf, size_t count
+@@ -98,6 +225,7 @@ static ssize_t uid_policy_read(struct file *file, char __user *buf, size_t count
              ret = -EAGAIN;
              goto out;
          }
@@ -3848,7 +4057,7 @@ index bbbc9605..45b5b2d0 100644
          ret = wait_event_interruptible(policy_wait, uid_policy_reader_ready(reader));
          if (ret)
              goto out;
-@@ -121,6 +226,7 @@ static __poll_t uid_policy_poll(struct file *file, poll_table *wait)
+@@ -121,6 +249,7 @@ static __poll_t uid_policy_poll(struct file *file, poll_table *wait)
  {
      struct uid_policy_reader *reader = file->private_data;
  
@@ -3857,7 +4066,7 @@ index bbbc9605..45b5b2d0 100644
      return uid_policy_reader_ready(reader) ? EPOLLIN | EPOLLRDNORM : 0;
  }
 diff --git a/kernel/policy/uid_policy.h b/kernel/policy/uid_policy.h
-index 8824a492..921cda37 100644
+index 8824a492..5e47b143 100644
 --- a/kernel/policy/uid_policy.h
 +++ b/kernel/policy/uid_policy.h
 @@ -4,6 +4,7 @@
@@ -3868,7 +4077,7 @@ index 8824a492..921cda37 100644
  
  /* Serializes profile and manager changes with snapshots. */
  extern struct mutex ksu_uid_policy_mutex;
-@@ -13,6 +14,17 @@ u64 ksu_uid_policy_generation(void);
+@@ -13,6 +14,34 @@ u64 ksu_uid_policy_generation(void);
  void ksu_uid_policy_changed(void);
  void ksu_uid_policy_notify(void);
  
@@ -3879,6 +4088,23 @@ index 8824a492..921cda37 100644
 +
 +/* Pre-wait corruption repair for the reader paths. */
 +void ksu_uid_policy_wait_head_guard(void);
++
++/* v10 hunt instrumentation: blast-radius pads bracketing policy_wait
++ * in module .data (initialized so they share policy_wait's section and
++ * stay adjacent in practice), plus a sampler for the 10 Hz canary
++ * monitor (infra/canary_monitor.c). */
++#define KSU_CANARY_PADS 4
++#define KSU_CANARY_PAD_LO(i) (0x5A5A5A5A00000000ULL | (u64)(i))
++#define KSU_CANARY_PAD_HI(i) (0xA5A5A5A500000000ULL | (u64)(i))
++
++struct ksu_canary_sample {
++    unsigned long wait_next;
++    unsigned long wait_prev;
++    u64 pad_lo[KSU_CANARY_PADS];
++    u64 pad_hi[KSU_CANARY_PADS];
++};
++
++void ksu_uid_policy_canary_sample(struct ksu_canary_sample *out);
 +
 +/* Set by core/init.c at init-done; gates the init-time notify skip. */
 +extern bool ksu_init_done;
