@@ -2336,10 +2336,10 @@ index 795d94da..3f0bba07 100644
  
 diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
 new file mode 100644
-index 00000000..6b6563ea
+index 00000000..4bfaabaf
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.c
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,478 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Central registry for target-kernel symbols that are not exported.
@@ -2721,21 +2721,34 @@ index 00000000..6b6563ea
 + * task_struct layout self-test.
 + *
 + * The module is compiled against a sched.h patched to the device's
-+ * measured layout (patches/0003): group_leader@0x680, thread_node@0x708,
-+ * cred@0x818, fs@0x828, files@0x830, signal@0x840, sighand@0x848,
-+ * seccomp@0x8b0 (stock: 0x670/0x6f0/0x7e0/0x800/0x808/0x818/0x820/0x888).
++ * measured layout (patches/0003): cred@0x660, group_leader@0x680,
++ * thread_node@0x708, comm@0x7e8, real_cred@0x818, fs@0x828,
++ * files@0x830, signal@0x840, sighand@0x848, seccomp@0x8b0 (stock:
++ * 0x7e0/0x670/0x6f0/0x7e8/0x7d8/0x800/0x808/0x818/0x820/0x888).
 + *
 + * Every check below only compares pointers or reads inside the
 + * init_task object until the layout is confirmed, so a wrong patch
-+ * fails cleanly (-EINVAL) instead of faulting; the one dereference
-+ * (init cred) runs last, behind a kernel-address guard.
++ * fails cleanly (-EINVAL) instead of faulting. The credential offsets
++ * are gated on current instead of init_task: the loader's dance has
++ * already pointed current's cred and real_cred at the static
++ * init_cred (uid 0, full caps) by insmod time, whereas vivo rewrites
++ * init_task's cred pointers at boot (run 29: init_task+0x818 held a
++ * slab object that is not a root cred). init_task's pointers are
++ * still logged for diagnosis, behind a page-safe kernel-address guard.
 + */
 +#define KSU_LINEAR_MAP_BASE 0xffffff8000000000UL /* arm64 linear-map base (PAGE_OFFSET) */
++
++static bool ksu_safe_kernel_read(const void *p, size_t len)
++{
++    unsigned long a = (unsigned long)p;
++
++    return a >= KSU_LINEAR_MAP_BASE && (a & 0xfff) + len <= 0x1000;
++}
 +
 +int ksu_verify_task_layout(void)
 +{
 +    struct task_struct *t = &init_task;
-+    const struct cred *cred;
++    const struct cred *cred, *real_cred;
 +    int bad = 0;
 +
 +    /* Pre-divergence sanity: pid@0x630, real_parent@0x640. */
@@ -2779,12 +2792,30 @@ index 00000000..6b6563ea
 +    if (bad)
 +        return -EINVAL;
 +
-+    cred = t->cred;
++    /* Cred offsets (cred@0x660, real_cred@0x818), gated on current:
++     * the dance has already made it root (uid 0, full caps). */
++    cred = current->cred;
++    real_cred = current->real_cred;
 +    if (!cred || (unsigned long)cred < KSU_LINEAR_MAP_BASE || cred->uid.val != 0 || cred->euid.val != 0 ||
 +        cred->cap_effective.cap[0] != ~0U || cred->cap_effective.cap[1] != ~0U) {
-+        pr_err("layout: init cred sanity failed (cred %px)\n", cred);
++        pr_err("layout: current cred sanity failed (cred %px)\n", cred);
 +        return -EINVAL;
 +    }
++    if (!real_cred || (unsigned long)real_cred < KSU_LINEAR_MAP_BASE) {
++        pr_err("layout: current real_cred sanity failed (real_cred %px)\n", real_cred);
++        return -EINVAL;
++    }
++    if (cred != real_cred)
++        pr_info("layout: current cred %px != real_cred %px\n", cred, real_cred);
++
++    /* Log-only: vivo rewrites init_task's cred pointers at boot. */
++    pr_info("layout: init_task cred %px real_cred %px\n", t->cred, t->real_cred);
++    if (ksu_safe_kernel_read(t->cred, sizeof(*t->cred)))
++        pr_info("layout: init cred uid %u euid %u caps %08x %08x\n", t->cred->uid.val, t->cred->euid.val,
++                t->cred->cap_effective.cap[0], t->cred->cap_effective.cap[1]);
++    if (ksu_safe_kernel_read(t->real_cred, sizeof(*t->real_cred)))
++        pr_info("layout: init real_cred uid %u euid %u caps %08x %08x\n", t->real_cred->uid.val,
++                t->real_cred->euid.val, t->real_cred->cap_effective.cap[0], t->real_cred->cap_effective.cap[1]);
 +    return 0;
 +}
 diff --git a/kernel/infra/kernel_syms.h b/kernel/infra/kernel_syms.h

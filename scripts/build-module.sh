@@ -77,13 +77,17 @@ git -C "$WORK/msm-4.19" apply --check "$REPO_ROOT/patches/0002-device-struct-mod
 git -C "$WORK/msm-4.19" apply "$REPO_ROOT/patches/0002-device-struct-module-layout.patch"
 
 # The device kernel's task_struct also diverges from this header:
-# group_leader/thread_node/cred/fs/files/signal/sighand/seccomp sit at
-# +0x10/+0x18/+0x38/+0x28/+0x28/+0x28/+0x28/+0x28 (measured from the
-# device Image; with stock offsets the module's walks and cred reads
-# corrupted memory and oopsed run 28a2). 0003 relocates the fields in
-# sched.h so the module compiles against the device layout; the module
-# re-verifies the layout at init (ksu_verify_task_layout) and refuses
-# to load on mismatch.
+# group_leader/thread_node/fs/files/signal/sighand/seccomp sit at
+# +0x10/+0x18/+0x28/+0x28/+0x28/+0x28/+0x28, while cred moves to
+# 0x660 (between children and sibling) and real_cred to 0x818
+# (measured from the device Image and cross-checked against the
+# loader's target header; with stock offsets the module's walks and
+# cred reads corrupted memory and oopsed run 28a2, and the run-29
+# self-test caught the misplaced cred). 0003 relocates the fields in
+# sched.h so the module compiles against the device layout; the
+# module re-verifies the layout at init (ksu_verify_task_layout,
+# gating the cred offsets on the dance-escalated current) and
+# refuses to load on mismatch.
 git -C "$WORK/msm-4.19" apply --check "$REPO_ROOT/patches/0003-device-task-struct-layout.patch"
 git -C "$WORK/msm-4.19" apply "$REPO_ROOT/patches/0003-device-task-struct-layout.patch"
 
