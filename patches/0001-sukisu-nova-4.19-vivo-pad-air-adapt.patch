@@ -1,8 +1,14 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index 3d4c6354..fda45265 100644
+index 3d4c6354..3ffe93b7 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
-@@ -27,6 +27,7 @@ kernelsu-objs += infra/event_queue.o
+@@ -1,4 +1,5 @@
+ kernelsu-objs := core/init.o
++kernelsu-objs += core/watchpoint.o
+ 
+ kernelsu-objs += feature/kernel_umount.o
+ kernelsu-objs += feature/module_blacklist.o
+@@ -27,6 +28,7 @@ kernelsu-objs += infra/event_queue.o
  kernelsu-objs += infra/seccomp_cache.o
  kernelsu-objs += infra/su_mount_ns.o
  kernelsu-objs += infra/symbol_resolver.o
@@ -10,7 +16,7 @@ index 3d4c6354..fda45265 100644
  
  ifneq ($(CONFIG_KSU_DISABLE_MANAGER),y)
  kernelsu-objs += manager/apk_sign.o
-@@ -173,7 +174,15 @@ $(warning -- KernelSU: $(KSU_UAPI_INC) not found, preinit disabled)
+@@ -173,7 +175,15 @@ $(warning -- KernelSU: $(KSU_UAPI_INC) not found, preinit disabled)
  ccflags-y += -DKSU_NO_PREINIT
  endif
  
@@ -26,7 +32,7 @@ index 3d4c6354..fda45265 100644
  
  MDIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
  
-@@ -201,8 +210,8 @@ git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=
+@@ -201,8 +211,8 @@ git_latest_tag   = $(shell cd $(KSU_SRC) && $(GIT_BIN) describe --tags --abbrev=
  $(shell cd $(KSU_SRC) 2>/dev/null && [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow 2>/dev/null)
  
  RELEASE_API_BASE := https://git.nya.shirkneko.top:20003/api/v1/repos/$(REPO_OWNER)/$(REPO_NAME)
@@ -55,10 +61,10 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..8d875b11 100644
+index 5941f2dc..d115d494 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
-@@ -1,15 +1,22 @@
+@@ -1,15 +1,23 @@
  #include <linux/export.h>
  #include <linux/fs.h>
  #include <linux/kobject.h>
@@ -78,10 +84,11 @@ index 5941f2dc..8d875b11 100644
  #include "policy/app_profile.h"
  #include "policy/feature.h"
 +#include "policy/uid_policy.h"
++#include "core/watchpoint.h"
  #include "klog.h" // IWYU pragma: keep
  #include "manager/manager_observer.h"
  #include "manager/throne_tracker.h"
-@@ -31,6 +38,7 @@
+@@ -31,6 +39,7 @@
  #include "feature/shell_su_adb_only.h"
  #include "feature/module_blacklist.h"
  #include "infra/symbol_resolver.h"
@@ -89,7 +96,7 @@ index 5941f2dc..8d875b11 100644
  #include "preinit/preinit.h"
  #include "extension/extension.h"
  
-@@ -79,6 +87,9 @@ __attribute__((naked)) int __init kernelsu_init_early(void)
+@@ -79,6 +88,9 @@ __attribute__((naked)) int __init kernelsu_init_early(void)
  
  struct cred *ksu_cred;
  bool ksu_late_loaded;
@@ -99,7 +106,7 @@ index 5941f2dc..8d875b11 100644
  
  #ifdef CONFIG_KSU_DEBUG
  bool allow_shell = true;
-@@ -101,9 +112,118 @@ module_param(spoof_release, charp, 0);
+@@ -101,9 +113,130 @@ module_param(spoof_release, charp, 0);
  static char *spoof_version = NULL;
  module_param(spoof_version, charp, 0);
  
@@ -118,6 +125,7 @@ index 5941f2dc..8d875b11 100644
 +
 +static int ksu_progress;
 +static int ksu_trace_n;
++static struct proc_dir_entry *ksu_progress_pde;
 +
 +static int ksu_prog_show(struct seq_file *m, void *v)
 +{
@@ -147,14 +155,22 @@ index 5941f2dc..8d875b11 100644
 + */
 +void ksu_trace_step(const char *step)
 +{
++    unsigned short pde_mode = 0;
++
 +    ksu_trace_n++;
 +    WRITE_ONCE(ksu_progress, ksu_trace_n);
 +    /* wait= is the policy_wait.head.next canary: the queue is empty
 +     * for the whole init, so this must stay the self-link address;
 +     * any other value names the exact step where the run-34-style
 +     * corruption appeared. */
-+    pr_info("ksu init: %d %s wait=0x%lx\n", ksu_trace_n, step,
-+            ksu_uid_policy_wait_head_next());
++    /* pde_mode= is the ksu_progress proc_dir_entry mode canary
++     * (umode_t at PDE+4; the struct is opaque to modules): 0444
++     * prints as 0x124, and the run-35 strike-3 signature is a u16
++     * zero here. */
++    if (ksu_progress_pde)
++        pde_mode = *(unsigned short *)((char *)ksu_progress_pde + 4);
++    pr_info("ksu init: %d %s wait=0x%lx pde_mode=0x%x\n", ksu_trace_n, step,
++            ksu_uid_policy_wait_head_next(), pde_mode);
 +    if (init_trace)
 +        msleep(1500);
 +}
@@ -208,17 +224,20 @@ index 5941f2dc..8d875b11 100644
      int ret;
 +    bool selinux_repaired = false;
 +
++    /* v8: catch the corruption writer in the act, from init-entry on. */
++    ksu_wp_arm_policy_wait();
 +    ksu_trace_step("init-entry");
 +
 +    /* First: give unprivileged shells a live progress channel.  kmsg is
 +     * root-only on this device and there is no pstore, so this is the only
 +     * hang locator that survives a loader-induced hard reset. */
-+    proc_create("ksu_progress", 0444, NULL, &ksu_prog_fops);
++    ksu_progress_pde = proc_create("ksu_progress", 0444, NULL, &ksu_prog_fops);
++    ksu_wp_arm_pde(ksu_progress_pde);
 +    ksu_trace_step("proc-channel-up");
  
      pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
-@@ -141,19 +261,67 @@ int __init kernelsu_init(void)
+@@ -141,19 +274,71 @@ int __init kernelsu_init(void)
          pr_alert("shell is allowed at init!");
      }
  
@@ -234,6 +253,7 @@ index 5941f2dc..8d875b11 100644
 +    ret = ksu_kernel_syms_init();
 +    if (ret) {
 +        pr_err("kernel symbol registry init failed: %d\n", ret);
++        ksu_wp_disarm_all();
 +        remove_proc_entry("ksu_progress", NULL);
 +        return ret;
 +    }
@@ -249,6 +269,7 @@ index 5941f2dc..8d875b11 100644
 +    ret = ksu_verify_task_layout();
 +    if (ret) {
 +        pr_err("task_struct layout self-test failed; aborting load\n");
++        ksu_wp_disarm_all();
 +        remove_proc_entry("ksu_progress", NULL);
 +        return ret;
 +    }
@@ -256,6 +277,7 @@ index 5941f2dc..8d875b11 100644
      ksu_cred = prepare_creds();
      if (!ksu_cred) {
          pr_err("prepare cred failed!\n");
++        ksu_wp_disarm_all();
 +        remove_proc_entry("ksu_progress", NULL);
          return -ENOSYS;
      }
@@ -284,11 +306,12 @@ index 5941f2dc..8d875b11 100644
      if (ret) {
          put_cred(ksu_cred);
          ksu_cred = NULL;
++        ksu_wp_disarm_all();
 +        remove_proc_entry("ksu_progress", NULL);
          return ret;
      }
  
-@@ -161,54 +329,101 @@ int __init kernelsu_init(void)
+@@ -161,54 +346,101 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -392,7 +415,7 @@ index 5941f2dc..8d875b11 100644
          }
  
      } else {
-@@ -225,16 +440,31 @@ int __init kernelsu_init(void)
+@@ -225,16 +457,32 @@ int __init kernelsu_init(void)
          ksu_file_wrapper_init();
      }
  
@@ -419,12 +442,13 @@ index 5941f2dc..8d875b11 100644
  
  void __exit kernelsu_exit(void)
  {
++    ksu_wp_disarm_all();
 +    remove_proc_entry("ksu_progress", NULL);
 +
      // Phase 1: Stop all hooks first to prevent new callbacks
      ksu_syscall_hook_manager_exit();
  
-@@ -249,7 +479,9 @@ void __exit kernelsu_exit(void)
+@@ -249,7 +497,9 @@ void __exit kernelsu_exit(void)
      synchronize_rcu();
  
      // Phase 2: Now safe to release data structures
@@ -434,7 +458,7 @@ index 5941f2dc..8d875b11 100644
  
      ksu_throne_tracker_exit();
  
-@@ -278,9 +510,13 @@ module_exit(kernelsu_exit);
+@@ -278,9 +528,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
@@ -447,6 +471,126 @@ index 5941f2dc..8d875b11 100644
  #else
  MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
  #endif
++#endif
+diff --git a/kernel/core/watchpoint.c b/kernel/core/watchpoint.c
+new file mode 100644
+index 00000000..1b0829c5
+--- /dev/null
++++ b/kernel/core/watchpoint.c
+@@ -0,0 +1,92 @@
++#include <linux/err.h>
++#include <linux/hw_breakpoint.h>
++#include <linux/kernel.h>
++#include <linux/perf_event.h>
++#include <linux/printk.h>
++#include <linux/sched.h>
++
++#include "core/watchpoint.h"
++#include "klog.h" // IWYU pragma: keep
++#include "policy/uid_policy.h"
++
++/*
++ * Run-35 post-mortem: an unknown writer zeroed bits [31:16] of
++ * policy_wait.head.next twice in one boot (strikes 1 and 2) and, by the
++ * same u16-zero signature, most likely the ksu_progress proc_dir_entry's
++ * mode field a third time; strike 2 crashed ksud in __wake_up_common and
++ * left the device holding a dead task's locks.  ARM64 hardware write
++ * watchpoints catch the writer mid-store: register_wide_hw_breakpoint()
++ * arms one perf breakpoint event per online CPU (kernel-internal creation
++ * ignores perf_event_paranoid; the debug slots are per-CPU), and the
++ * handler runs in debug-exception context where printk/dump_stack are
++ * safe.
++ */
++static struct perf_event * __percpu *wp_policy_wait;
++static struct perf_event * __percpu *wp_pde;
++
++static void ksu_wp_handler(struct perf_event *event, struct perf_sample_data *data, struct pt_regs *regs)
++{
++    pr_emerg("wp hit: addr=0x%llx comm=%s pid=%d pc=%px\n",
++             (unsigned long long)event->attr.bp_addr, current->comm, task_pid_nr(current),
++             regs ? (void *)regs->pc : NULL);
++    dump_stack();
++}
++
++static struct perf_event * __percpu *ksu_wp_register(void *addr, const char *what)
++{
++    struct perf_event_attr attr = {};
++    struct perf_event * __percpu *events;
++
++    attr.type = PERF_TYPE_BREAKPOINT;
++    attr.size = sizeof(attr);
++    attr.bp_type = HW_BREAKPOINT_W;
++    attr.bp_addr = (u64)addr;
++    attr.bp_len = 8;
++    attr.sample_period = 1;
++
++    events = register_wide_hw_breakpoint(&attr, ksu_wp_handler, NULL);
++    if (IS_ERR_OR_NULL(events)) {
++        pr_emerg("wp arm failed: %s at %px: %ld (continuing without)\n", what, addr,
++                 events ? PTR_ERR(events) : -ENOMEM);
++        return NULL;
++    }
++    pr_emerg("wp armed: %s at %px (8 bytes, W)\n", what, addr);
++    return events;
++}
++
++/* #1: the proven strike target, armed at init-entry so the whole init
++ * window is covered.  The init-done repair, the notify guard's repair and
++ * any legitimate waiter churn also trip it; those self-hits are
++ * identifiable by comm and backtrace and double as proof the watchpoint
++ * is live. */
++void ksu_wp_arm_policy_wait(void)
++{
++    wait_queue_head_t *q = ksu_uid_policy_wait_queue();
++
++    wp_policy_wait = ksu_wp_register(&q->head.next, "policy_wait.head.next");
++}
++
++/* #2: the ksu_progress proc_dir_entry.  4.19 layout: low_ino u32 @0,
++ * mode u16 @4, nlink u16 @6, so one 8-byte watch at the PDE base covers
++ * all three (the strike-3 mode-zeroing signature).  Nothing legitimately
++ * writes these fields after proc_create returns. */
++void ksu_wp_arm_pde(struct proc_dir_entry *pde)
++{
++    if (!pde) {
++        pr_emerg("wp arm skipped: proc_create failed\n");
++        return;
++    }
++    wp_pde = ksu_wp_register((void *)pde, "ksu_progress_pde[low_ino|mode|nlink]");
++}
++
++void ksu_wp_disarm_all(void)
++{
++    if (wp_policy_wait) {
++        unregister_wide_hw_breakpoint(wp_policy_wait);
++        wp_policy_wait = NULL;
++    }
++    if (wp_pde) {
++        unregister_wide_hw_breakpoint(wp_pde);
++        wp_pde = NULL;
++    }
++}
+diff --git a/kernel/core/watchpoint.h b/kernel/core/watchpoint.h
+new file mode 100644
+index 00000000..32f5a6c6
+--- /dev/null
++++ b/kernel/core/watchpoint.h
+@@ -0,0 +1,16 @@
++#ifndef __KSU_H_WATCHPOINT
++#define __KSU_H_WATCHPOINT
++
++#include <linux/wait.h>
++
++struct proc_dir_entry;
++
++/* v8: ARM64 hardware write watchpoints on the two run-35 corruption
++ * targets; a hit logs the writing task and a backtrace. */
++void ksu_wp_arm_policy_wait(void);
++void ksu_wp_arm_pde(struct proc_dir_entry *pde);
++/* Disarm everything: called on every init failure path and module exit,
++ * before the watched memory (module image / proc entry) is freed. */
++void ksu_wp_disarm_all(void);
++
 +#endif
 diff --git a/kernel/extension/cpu_spoof.c b/kernel/extension/cpu_spoof.c
 index 9dcc1b37..dd019154 100644
@@ -3694,23 +3838,24 @@ index 20bf5fff..3f5d50ff 100644
      }
      rcu_read_unlock();
 diff --git a/kernel/policy/uid_policy.c b/kernel/policy/uid_policy.c
-index bbbc9605..762d1c7c 100644
+index bbbc9605..78fe6d37 100644
 --- a/kernel/policy/uid_policy.c
 +++ b/kernel/policy/uid_policy.c
-@@ -6,9 +6,12 @@
+@@ -6,9 +6,13 @@
  #include <linux/limits.h>
  #include <linux/mm.h>
  #include <linux/poll.h>
 +#include <linux/printk.h>
 +#include <linux/sched.h>
  #include <linux/slab.h>
++#include <linux/spinlock.h>
  #include <linux/uaccess.h>
  
 +#include "klog.h" // IWYU pragma: keep
  #include "policy/allowlist.h"
  #include "policy/uid_policy.h"
  #include "uapi/supercall.h"
-@@ -17,6 +20,54 @@ DEFINE_MUTEX(ksu_uid_policy_mutex);
+@@ -17,6 +21,79 @@ DEFINE_MUTEX(ksu_uid_policy_mutex);
  static atomic64_t policy_generation = ATOMIC64_INIT(1);
  static DECLARE_WAIT_QUEUE_HEAD(policy_wait);
  
@@ -3731,6 +3876,11 @@ index bbbc9605..762d1c7c 100644
 +unsigned long ksu_uid_policy_wait_head_next(void)
 +{
 +    return (unsigned long)READ_ONCE(policy_wait.head.next);
++}
++
++wait_queue_head_t *ksu_uid_policy_wait_queue(void)
++{
++    return &policy_wait;
 +}
 +
 +/* Called from the sys_enter probe on every syscall while init runs:
@@ -3762,13 +3912,36 @@ index bbbc9605..762d1c7c 100644
 +    WRITE_ONCE(policy_wait.head.prev, &policy_wait.head);
 +}
 +
++/* Probe-based corruption repair (queue lock held): a real
++ * wait_queue_entry lives in mapped kernel memory, while the run-35
++ * corruption value points into unmapped module-region space.  Only a
++ * failed probe repairs, so a legitimately linked reader is never
++ * orphaned. */
++static void ksu_policy_wait_probe_repair_locked(void)
++{
++    struct list_head *first;
++    unsigned long probe;
++
++    first = READ_ONCE(policy_wait.head.next);
++    if (!probe_kernel_read(&probe, first, sizeof(probe)))
++        return;
++
++    pr_err("policy_wait corrupted (unmapped next=0x%lx prev=0x%lx); repairing to empty\n",
++           (unsigned long)first, (unsigned long)READ_ONCE(policy_wait.head.prev));
++    WRITE_ONCE(policy_wait.head.next, &policy_wait.head);
++    WRITE_ONCE(policy_wait.head.prev, &policy_wait.head);
++}
++
  struct uid_policy_reader {
      struct mutex read_mutex;
      atomic64_t generation;
-@@ -35,6 +86,13 @@ void ksu_uid_policy_changed(void)
+@@ -35,7 +112,39 @@ void ksu_uid_policy_changed(void)
  
  void ksu_uid_policy_notify(void)
  {
+-    wake_up_interruptible_poll(&policy_wait, EPOLLIN | EPOLLRDNORM);
++    unsigned long flags;
++
 +    /* No eventfd can exist before init completes, so no reader can be
 +     * waiting; skipping the wake_up during init also keeps it away
 +     * from a possibly corrupted head (run-34 oops).  The generation
@@ -3776,14 +3949,62 @@ index bbbc9605..762d1c7c 100644
 +    if (!READ_ONCE(ksu_init_done))
 +        return;
 +
-     wake_up_interruptible_poll(&policy_wait, EPOLLIN | EPOLLRDNORM);
++    /* Run-35 oops (strike 2): the corruption writer is not limited to
++     * the init window.  Repair under the queue lock before walking:
++     * waking the repaired-empty queue is safe, while walking the
++     * corrupted next faults and leaves a dead task holding this lock
++     * and ksu_uid_policy_mutex. */
++    spin_lock_irqsave(&policy_wait.lock, flags);
++    if (unlikely(!policy_wait_intact()))
++        ksu_policy_wait_probe_repair_locked();
++    __wake_up_locked_key(&policy_wait, TASK_INTERRUPTIBLE, (void *)(EPOLLIN | EPOLLRDNORM));
++    spin_unlock_irqrestore(&policy_wait.lock, flags);
++}
++
++/* Pre-wait repair for the reader paths: wait_event/poll_wait link
++ * entries through head.next and would fault on the corrupted value. */
++void ksu_uid_policy_wait_head_guard(void)
++{
++    unsigned long flags;
++
++    if (policy_wait_intact())
++        return;
++    spin_lock_irqsave(&policy_wait.lock, flags);
++    if (!policy_wait_intact())
++        ksu_policy_wait_probe_repair_locked();
++    spin_unlock_irqrestore(&policy_wait.lock, flags);
  }
  
+ int ksu_uid_policy_get_snapshot(void __user *arg)
+@@ -98,6 +207,7 @@ static ssize_t uid_policy_read(struct file *file, char __user *buf, size_t count
+             ret = -EAGAIN;
+             goto out;
+         }
++        ksu_uid_policy_wait_head_guard();
+         ret = wait_event_interruptible(policy_wait, uid_policy_reader_ready(reader));
+         if (ret)
+             goto out;
+@@ -121,6 +231,7 @@ static __poll_t uid_policy_poll(struct file *file, poll_table *wait)
+ {
+     struct uid_policy_reader *reader = file->private_data;
+ 
++    ksu_uid_policy_wait_head_guard();
+     poll_wait(file, &policy_wait, wait);
+     return uid_policy_reader_ready(reader) ? EPOLLIN | EPOLLRDNORM : 0;
+ }
 diff --git a/kernel/policy/uid_policy.h b/kernel/policy/uid_policy.h
-index 8824a492..34811c40 100644
+index 8824a492..89e91320 100644
 --- a/kernel/policy/uid_policy.h
 +++ b/kernel/policy/uid_policy.h
-@@ -13,6 +13,14 @@ u64 ksu_uid_policy_generation(void);
+@@ -4,6 +4,7 @@
+ #include <linux/mutex.h>
+ #include <linux/types.h>
+ #include <linux/uaccess.h>
++#include <linux/wait.h>
+ 
+ /* Serializes profile and manager changes with snapshots. */
+ extern struct mutex ksu_uid_policy_mutex;
+@@ -13,6 +14,19 @@ u64 ksu_uid_policy_generation(void);
  void ksu_uid_policy_changed(void);
  void ksu_uid_policy_notify(void);
  
@@ -3791,6 +4012,11 @@ index 8824a492..34811c40 100644
 +unsigned long ksu_uid_policy_wait_head_next(void);
 +void ksu_uid_policy_canary(const char *where, long detail);
 +void ksu_uid_policy_repair_wait_head(void);
++
++/* v8: the queue address for the write watchpoint, and the pre-wait
++ * corruption repair for the reader paths. */
++wait_queue_head_t *ksu_uid_policy_wait_queue(void);
++void ksu_uid_policy_wait_head_guard(void);
 +
 +/* Set by core/init.c at init-done; gates the init-time notify skip. */
 +extern bool ksu_init_done;
