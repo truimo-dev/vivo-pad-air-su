@@ -1398,7 +1398,7 @@ index 384cda3d..77de24f5 100644
  
      if (ns) {
 diff --git a/kernel/hook/arm64/patch_memory.c b/kernel/hook/arm64/patch_memory.c
-index fdbb5dea..fb20c2eb 100644
+index fdbb5dea..661ef019 100644
 --- a/kernel/hook/arm64/patch_memory.c
 +++ b/kernel/hook/arm64/patch_memory.c
 @@ -8,73 +8,67 @@
@@ -1761,9 +1761,13 @@ index fdbb5dea..fb20c2eb 100644
          /* Notify other processors with an additional increment. */
          atomic_inc(&pp->cpu_count);
      } else {
-@@ -187,7 +305,8 @@ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
+@@ -185,9 +303,12 @@ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
+         .flags = flags,
+     };
  
++    pr_info("ksu_patch_text: begin dst 0x%lx len %zu flags 0x%x\n", (unsigned long)dst, len, flags);
      ret = stop_machine(ksu_patch_text_cb, &info, cpu_online_mask);
++    pr_info("ksu_patch_text: end dst 0x%lx ret %d stage %d\n", (unsigned long)dst, ret, info.stage);
      if (ret)
 -        pr_err("failed to patch kernel address 0x%lx: %d\n", (unsigned long)dst, ret);
 +        pr_err("failed to patch kernel address 0x%lx: %d (stage %d, sec_va 0x%lx, sec_pa 0x%lx, pgd_entry 0x%llx, pmd_old 0x%llx)\n",
@@ -2170,10 +2174,10 @@ index 795d94da..3f0bba07 100644
  
 diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
 new file mode 100644
-index 00000000..211ab2fe
+index 00000000..9e8e5bed
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.c
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,365 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Central registry for target-kernel symbols that are not exported.
@@ -2503,6 +2507,8 @@ index 00000000..211ab2fe
 +        return -ENOENT;
 +    }
 +
++    pr_info("kernel_syms: anchors ok (kln 0x%lx)\n", kln);
++
 +    ksu_policydb_read = (typeof(ksu_policydb_read))(kln + KSU_KLN_POLICYDB_READ);
 +    ksu_policydb_write = (typeof(ksu_policydb_write))(kln + KSU_KLN_POLICYDB_WRITE);
 +    ksu_policydb_destroy = (typeof(ksu_policydb_destroy))(kln + KSU_KLN_POLICYDB_DESTROY);
@@ -2522,6 +2528,7 @@ index 00000000..211ab2fe
 +    for (i = 0; i < ARRAY_SIZE(ksu_syms); i++) {
 +        unsigned long addr = find_kernel_symbol_exact(ksu_syms[i].name);
 +
++        pr_info("kernel_syms: [%d/%lu] %s = 0x%lx\n", i + 1, ARRAY_SIZE(ksu_syms), ksu_syms[i].name, addr);
 +        if (!addr) {
 +            pr_err("kernel_syms: %s not found\n", ksu_syms[i].name);
 +            ret = -ENOENT;
