@@ -55,7 +55,7 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..cd3cf752 100644
+index 5941f2dc..dc09d2c3 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
 @@ -1,11 +1,17 @@
@@ -198,16 +198,23 @@ index 5941f2dc..cd3cf752 100644
  
      pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
-@@ -149,7 +260,49 @@ int __init kernelsu_init(void)
+@@ -141,19 +252,67 @@ int __init kernelsu_init(void)
+         pr_alert("shell is allowed at init!");
+     }
  
-     pr_info("initializing symbol resolver\n");
-     ksu_init_symbol_resolver();
++    /*
++     * ksu_cred is prepared only after the layout self-test has
++     * verified (and, if needed, repaired) current's creds: the dance
++     * can leave current->cred pointing at module memory mid-load
++     * (run 30), and prepare_creds() would memcpy from that.
++     */
++    pr_info("initializing symbol resolver\n");
++    ksu_init_symbol_resolver();
 +    ksu_trace_step("kernel-syms-init");
 +    ret = ksu_kernel_syms_init();
 +    if (ret) {
 +        pr_err("kernel symbol registry init failed: %d\n", ret);
-+        put_cred(ksu_cred);
-+        ksu_cred = NULL;
++        remove_proc_entry("ksu_progress", NULL);
 +        return ret;
 +    }
 +
@@ -222,11 +229,19 @@ index 5941f2dc..cd3cf752 100644
 +    ret = ksu_verify_task_layout();
 +    if (ret) {
 +        pr_err("task_struct layout self-test failed; aborting load\n");
-+        put_cred(ksu_cred);
-+        ksu_cred = NULL;
++        remove_proc_entry("ksu_progress", NULL);
 +        return ret;
 +    }
++
+     ksu_cred = prepare_creds();
+     if (!ksu_cred) {
+         pr_err("prepare cred failed!\n");
++        remove_proc_entry("ksu_progress", NULL);
+         return -ENOSYS;
+     }
  
+-    pr_info("initializing symbol resolver\n");
+-    ksu_init_symbol_resolver();
 +    if (ksu_late_loaded) {
 +        if (selinux_repair) {
 +            /*
@@ -243,12 +258,17 @@ index 5941f2dc..cd3cf752 100644
 +            pr_info("selinux state repair skipped (selinux_repair=0)\n");
 +        }
 +    }
-+
+ 
 +    ksu_trace_step("selinux-inode-init");
      ret = ksu_selinux_inode_init();
      if (ret) {
          put_cred(ksu_cred);
-@@ -161,54 +314,101 @@ int __init kernelsu_init(void)
+         ksu_cred = NULL;
++        remove_proc_entry("ksu_progress", NULL);
+         return ret;
+     }
+ 
+@@ -161,54 +320,101 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -352,7 +372,7 @@ index 5941f2dc..cd3cf752 100644
          }
  
      } else {
-@@ -225,16 +425,27 @@ int __init kernelsu_init(void)
+@@ -225,16 +431,27 @@ int __init kernelsu_init(void)
          ksu_file_wrapper_init();
      }
  
@@ -380,7 +400,7 @@ index 5941f2dc..cd3cf752 100644
      // Phase 1: Stop all hooks first to prevent new callbacks
      ksu_syscall_hook_manager_exit();
  
-@@ -249,7 +460,9 @@ void __exit kernelsu_exit(void)
+@@ -249,7 +466,9 @@ void __exit kernelsu_exit(void)
      synchronize_rcu();
  
      // Phase 2: Now safe to release data structures
@@ -390,7 +410,7 @@ index 5941f2dc..cd3cf752 100644
  
      ksu_throne_tracker_exit();
  
-@@ -278,9 +491,13 @@ module_exit(kernelsu_exit);
+@@ -278,9 +497,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
@@ -2336,10 +2356,10 @@ index 795d94da..3f0bba07 100644
  
 diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
 new file mode 100644
-index 00000000..4bfaabaf
+index 00000000..02f529e4
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.c
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,495 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Central registry for target-kernel symbols that are not exported.
@@ -2359,12 +2379,14 @@ index 00000000..4bfaabaf
 + *     refuse to touch policy or mount memory.
 + */
 +#include <linux/compiler.h>
++#include <linux/cred.h>
 +#include <linux/errno.h>
 +#include <linux/bitops.h>
 +#include <linux/gfp.h>
 +#include <linux/init_task.h>
 +#include <linux/kernel.h>
 +#include <linux/printk.h>
++#include <linux/rcupdate.h>
 +#include <linux/slab.h>
 +#include <linux/string.h>
 +
@@ -2792,21 +2814,36 @@ index 00000000..4bfaabaf
 +    if (bad)
 +        return -EINVAL;
 +
-+    /* Cred offsets (cred@0x660, real_cred@0x818), gated on current:
-+     * the dance has already made it root (uid 0, full caps). */
++    /*
++     * Cred offsets (cred@0x660, real_cred@0x818), gated on current.
++     * r1 (real_cred) is the sound half of the loader's dance: the
++     * loader verified it through /proc real uid at load time.  r2
++     * (cred) can be overwritten afterwards by a stale dance stage
++     * firing during the module-load window (run 30: cred held a
++     * module-region pointer by self-test time while real_cred still
++     * pointed at init_cred).  So gate on real_cred only, and repair
++     * cred from it: cred is never dereferenced, so a corrupted
++     * (possibly unmapped) pointer cannot fault the self-test.  The
++     * repair also fixes the exit path - put_cred() on a garbage cred
++     * in do_exit() faults and degrades the kernel (run 30's delayed
++     * hard reset after a clean loader exit).
++     */
 +    cred = current->cred;
 +    real_cred = current->real_cred;
-+    if (!cred || (unsigned long)cred < KSU_LINEAR_MAP_BASE || cred->uid.val != 0 || cred->euid.val != 0 ||
-+        cred->cap_effective.cap[0] != ~0U || cred->cap_effective.cap[1] != ~0U) {
-+        pr_err("layout: current cred sanity failed (cred %px)\n", cred);
-+        return -EINVAL;
-+    }
-+    if (!real_cred || (unsigned long)real_cred < KSU_LINEAR_MAP_BASE) {
++    pr_info("layout: current cred %px real_cred %px\n", cred, real_cred);
++
++    if (!real_cred || (unsigned long)real_cred < KSU_LINEAR_MAP_BASE || real_cred->uid.val != 0 ||
++        real_cred->euid.val != 0 || real_cred->cap_effective.cap[0] != ~0U ||
++        real_cred->cap_effective.cap[1] != ~0U) {
 +        pr_err("layout: current real_cred sanity failed (real_cred %px)\n", real_cred);
 +        return -EINVAL;
 +    }
-+    if (cred != real_cred)
-+        pr_info("layout: current cred %px != real_cred %px\n", cred, real_cred);
++
++    if (cred != real_cred) {
++        pr_err("layout: cred %px != real_cred %px; repairing from real_cred\n", cred, real_cred);
++        rcu_assign_pointer(current->cred, get_cred((struct cred *)real_cred));
++        pr_info("layout: cred repaired -> %px\n", current->cred);
++    }
 +
 +    /* Log-only: vivo rewrites init_task's cred pointers at boot. */
 +    pr_info("layout: init_task cred %px real_cred %px\n", t->cred, t->real_cred);
