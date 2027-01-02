@@ -2356,10 +2356,10 @@ index 795d94da..3f0bba07 100644
  
 diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
 new file mode 100644
-index 00000000..02f529e4
+index 00000000..19ab7ece
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.c
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,543 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Central registry for target-kernel symbols that are not exported.
@@ -2406,6 +2406,7 @@ index 00000000..02f529e4
 +#define KSU_KLN_POLICYDB_DESTROY     0x369218UL
 +#define KSU_KLN_POLICYDB_LOAD_ISIDS  0x369758UL
 +#define KSU_KLN_DO_MOUNT             0x16607F0UL
++#define KSU_KLN_INIT_CRED            0x2C6ACC8UL
 +
 +void (*ksu_policydb_destroy)(struct policydb *p);
 +int (*ksu_policydb_load_isids)(struct policydb *p, struct sidtab *s);
@@ -2480,6 +2481,14 @@ index 00000000..02f529e4
 +struct sighand_struct *ksu_init_sighand;
 +struct signal_struct *ksu_init_signals;
 +struct fs_struct *ksu_init_fs;
++/*
++ * init_cred is kallsyms-scrubbed like the policydb_* set: computed as a
++ * kln delta in ksu_resolve_deltas() and content-validated there. The
++ * layout self-test re-points current's creds at it when the dance
++ * leaves a cred whose content is corrupted mid-load (run 31c).
++ */
++static struct cred *ksu_init_cred;
++static bool ksu_init_cred_ok;
 +struct files_struct *ksu_init_files;
 +struct rw_semaphore *ksu_uts_sem;
 +rwlock_t *ksu_tasklist_lock;
@@ -2682,6 +2691,8 @@ index 00000000..02f529e4
 +    { "__end_rodata", &ksu___end_rodata },
 +};
 +
++static bool ksu_safe_kernel_read(const void *p, size_t len);
++
 +static int ksu_resolve_deltas(void)
 +{
 +    unsigned long kln, a;
@@ -2704,6 +2715,26 @@ index 00000000..02f529e4
 +               KSU_KLN_SECURITY_READ_POLICY, kln);
 +        return -ENOENT;
 +    }
++
++    /*
++     * init_cred has no surviving kallsyms name to anchor the delta
++     * against, so validate the computed address by content instead.
++     * A failed validation only disables the self-test's cred content
++     * repair; the load itself does not depend on it.
++     */
++    a = kln + KSU_KLN_INIT_CRED;
++    if (ksu_safe_kernel_read((void *)a, sizeof(struct cred))) {
++        struct cred *ic = (struct cred *)a;
++
++        if (ic->uid.val == 0 && ic->euid.val == 0 && ic->cap_effective.cap[0] == ~0U &&
++            ic->cap_effective.cap[1] == ~0U) {
++            ksu_init_cred = ic;
++            ksu_init_cred_ok = true;
++        }
++    }
++    if (!ksu_init_cred_ok)
++        pr_err("kernel_syms: init_cred (kln+0x%lx) not validated; cred content repair disabled\n",
++               KSU_KLN_INIT_CRED);
 +
 +    ksu_policydb_read = (typeof(ksu_policydb_read))(kln + KSU_KLN_POLICYDB_READ);
 +    ksu_policydb_write = (typeof(ksu_policydb_write))(kln + KSU_KLN_POLICYDB_WRITE);
@@ -2835,11 +2866,28 @@ index 00000000..02f529e4
 +    if (!real_cred || (unsigned long)real_cred < KSU_LINEAR_MAP_BASE || real_cred->uid.val != 0 ||
 +        real_cred->euid.val != 0 || real_cred->cap_effective.cap[0] != ~0U ||
 +        real_cred->cap_effective.cap[1] != ~0U) {
-+        pr_err("layout: current real_cred sanity failed (real_cred %px)\n", real_cred);
-+        return -EINVAL;
-+    }
-+
-+    if (cred != real_cred) {
++        /*
++         * Run 31c: a stale dance stage overwrote the fresh fork cred's
++         * content (usage+uid) during the module-load window while both
++         * pointers stayed valid and equal, so the pointer repair below
++         * could not fire; the aborted load then left the corrupted
++         * object to put_cred() at exit, which corrupted the slab and
++         * hard-reset the box within a second. Re-point both fields at
++         * the static init_cred with real references: the corrupted
++         * object is abandoned without a put (a 176-byte leak), and
++         * exit's put_cred() pair balances the two get_cred()s.
++         */
++        if (ksu_init_cred_ok) {
++            pr_err("layout: real_cred sanity failed (real_cred %px); repairing from init_cred\n",
++                   real_cred);
++            rcu_assign_pointer(current->cred, get_cred(ksu_init_cred));
++            rcu_assign_pointer(current->real_cred, get_cred(ksu_init_cred));
++            pr_info("layout: cred repaired -> %px\n", current->cred);
++        } else {
++            pr_err("layout: current real_cred sanity failed (real_cred %px)\n", real_cred);
++            return -EINVAL;
++        }
++    } else if (cred != real_cred) {
 +        pr_err("layout: cred %px != real_cred %px; repairing from real_cred\n", cred, real_cred);
 +        rcu_assign_pointer(current->cred, get_cred((struct cred *)real_cred));
 +        pr_info("layout: cred repaired -> %px\n", current->cred);
