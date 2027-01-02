@@ -2356,10 +2356,10 @@ index 795d94da..3f0bba07 100644
  
 diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
 new file mode 100644
-index 00000000..19ab7ece
+index 00000000..66dd258b
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.c
-@@ -0,0 +1,543 @@
+@@ -0,0 +1,557 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Central registry for target-kernel symbols that are not exported.
@@ -2407,6 +2407,15 @@ index 00000000..19ab7ece
 +#define KSU_KLN_POLICYDB_LOAD_ISIDS  0x369758UL
 +#define KSU_KLN_DO_MOUNT             0x16607F0UL
 +#define KSU_KLN_INIT_CRED            0x2C6ACC8UL
++
++/*
++ * vivo's init_cred carries the full capability sets trimmed to
++ * CAP_LAST_CAP (37): cap_permitted/effective/bset = {~0, 0x3f}. Read
++ * directly from the shipped kernel image (boot.img, _text+0x2db2eb8);
++ * demanding ~0 in both words rejected a perfectly good root cred in
++ * runs 31c/32.
++ */
++#define KSU_EXPECTED_CAP_HI          0x3fU
 +
 +void (*ksu_policydb_destroy)(struct policydb *p);
 +int (*ksu_policydb_load_isids)(struct policydb *p, struct sidtab *s);
@@ -2485,7 +2494,9 @@ index 00000000..19ab7ece
 + * init_cred is kallsyms-scrubbed like the policydb_* set: computed as a
 + * kln delta in ksu_resolve_deltas() and content-validated there. The
 + * layout self-test re-points current's creds at it when the dance
-+ * leaves a cred whose content is corrupted mid-load (run 31c).
++ * leaves damaged pointers (run 30) or unexpectedly damaged content;
++ * the r1/r2 collateral only lands at init_cred+8 (gid/suid), which
++ * the self-test deliberately does not validate.
 + */
 +static struct cred *ksu_init_cred;
 +static bool ksu_init_cred_ok;
@@ -2727,7 +2738,7 @@ index 00000000..19ab7ece
 +        struct cred *ic = (struct cred *)a;
 +
 +        if (ic->uid.val == 0 && ic->euid.val == 0 && ic->cap_effective.cap[0] == ~0U &&
-+            ic->cap_effective.cap[1] == ~0U) {
++            ic->cap_effective.cap[1] == KSU_EXPECTED_CAP_HI) {
 +            ksu_init_cred = ic;
 +            ksu_init_cred_ok = true;
 +        }
@@ -2865,16 +2876,19 @@ index 00000000..19ab7ece
 +
 +    if (!real_cred || (unsigned long)real_cred < KSU_LINEAR_MAP_BASE || real_cred->uid.val != 0 ||
 +        real_cred->euid.val != 0 || real_cred->cap_effective.cap[0] != ~0U ||
-+        real_cred->cap_effective.cap[1] != ~0U) {
++        real_cred->cap_effective.cap[1] != KSU_EXPECTED_CAP_HI) {
 +        /*
-+         * Run 31c: a stale dance stage overwrote the fresh fork cred's
-+         * content (usage+uid) during the module-load window while both
-+         * pointers stayed valid and equal, so the pointer repair below
-+         * could not fire; the aborted load then left the corrupted
-+         * object to put_cred() at exit, which corrupted the slab and
-+         * hard-reset the box within a second. Re-point both fields at
-+         * the static init_cred with real references: the corrupted
-+         * object is abandoned without a put (a 176-byte leak), and
++         * Runs 31c/32 aborted here on the caps word: the child's cred
++         * is a faithful fork of vivo's init_cred, whose capability
++         * sets are trimmed to CAP_LAST_CAP (cap[1] = 0x3f, read from
++         * the shipped kernel image), not ~0. The dance's r1/r2
++         * collateral lands at init_cred+8 (gid/suid = victim field
++         * address) and the fork inherits it; deliberately not
++         * validated - uid/euid/caps are what root needs, and full
++         * caps let userspace setgid(0) back. The repair remains a net
++         * for real damage (run 30's pointer corruption): re-point
++         * both fields at the static init_cred with real references;
++         * the abandoned object leaks without a put (176 bytes), and
 +         * exit's put_cred() pair balances the two get_cred()s.
 +         */
 +        if (ksu_init_cred_ok) {
