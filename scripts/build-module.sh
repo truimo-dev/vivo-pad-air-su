@@ -76,6 +76,17 @@ fi
 git -C "$WORK/msm-4.19" apply --check "$REPO_ROOT/patches/0002-device-struct-module-layout.patch"
 git -C "$WORK/msm-4.19" apply "$REPO_ROOT/patches/0002-device-struct-module-layout.patch"
 
+# The device kernel's task_struct also diverges from this header:
+# group_leader/thread_node/cred/fs/files/signal/sighand/seccomp sit at
+# +0x10/+0x18/+0x38/+0x28/+0x28/+0x28/+0x28/+0x28 (measured from the
+# device Image; with stock offsets the module's walks and cred reads
+# corrupted memory and oopsed run 28a2). 0003 relocates the fields in
+# sched.h so the module compiles against the device layout; the module
+# re-verifies the layout at init (ksu_verify_task_layout) and refuses
+# to load on mismatch.
+git -C "$WORK/msm-4.19" apply --check "$REPO_ROOT/patches/0003-device-task-struct-layout.patch"
+git -C "$WORK/msm-4.19" apply "$REPO_ROOT/patches/0003-device-task-struct-layout.patch"
+
 K="$WORK/msm-4.19"
 MAKE="make -C $K ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
 

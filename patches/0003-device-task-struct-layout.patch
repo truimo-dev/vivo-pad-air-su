@@ -1,0 +1,60 @@
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index bd9a5958..79118770 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1021,6 +1021,8 @@ struct task_struct {
+ 	 */
+ 	struct list_head		children;
+ 	struct list_head		sibling;
++	/* vivo device layout: 0x10 of extra fields live here (see patches/0003). */
++	u8				vivo_pad_before_group_leader[0x10];
+ 	struct task_struct		*group_leader;
+ 
+ 	/*
+@@ -1035,6 +1037,8 @@ struct task_struct {
+ 	/* PID/PID hash table linkage. */
+ 	struct pid			*thread_pid;
+ 	struct hlist_node		pid_links[PIDTYPE_MAX];
++	/* vivo device layout: 0x08 of extra fields live here (see patches/0003). */
++	u8				vivo_pad_before_thread_group[0x08];
+ 	struct list_head		thread_group;
+ 	struct list_head		thread_node;
+ 
+@@ -1084,17 +1088,6 @@ struct task_struct {
+ 	struct list_head		cpu_timers[3];
+ #endif
+ 
+-	/* Process credentials: */
+-
+-	/* Tracer's credentials at attach: */
+-	const struct cred __rcu		*ptracer_cred;
+-
+-	/* Objective and real subjective task credentials (COW): */
+-	const struct cred __rcu		*real_cred;
+-
+-	/* Effective (overridable) subjective task credentials (COW): */
+-	const struct cred __rcu		*cred;
+-
+ 	/*
+ 	 * executable name, excluding path.
+ 	 *
+@@ -1106,6 +1099,19 @@ struct task_struct {
+ 
+ 	struct nameidata		*nameidata;
+ 
++	/*
++	 * vivo device layout: the credentials trio sits after nameidata
++	 * (measured from the device Image; see patches/0003).
++	 */
++	u8				vivo_pad_before_creds[0x08];
++	/* Tracer's credentials at attach: */
++	const struct cred __rcu		*ptracer_cred;
++	/* Objective and real subjective task credentials (COW): */
++	const struct cred __rcu		*real_cred;
++	/* Effective (overridable) subjective task credentials (COW): */
++	const struct cred __rcu		*cred;
++	u8				vivo_pad_after_creds[0x08];
++
+ #ifdef CONFIG_SYSVIPC
+ 	struct sysv_sem			sysvsem;
+ 	struct sysv_shm			sysvshm;

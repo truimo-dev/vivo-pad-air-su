@@ -55,7 +55,7 @@ index 61253b8a..415a29c5 100644
  	  To compile as a module, choose M here: the
  	  module will be called kernelsu.
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 5941f2dc..abbb7ecc 100644
+index 5941f2dc..cd3cf752 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
 @@ -1,11 +1,17 @@
@@ -198,7 +198,7 @@ index 5941f2dc..abbb7ecc 100644
  
      pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_PACKAGE_NAME "\n");
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
-@@ -149,7 +260,33 @@ int __init kernelsu_init(void)
+@@ -149,7 +260,49 @@ int __init kernelsu_init(void)
  
      pr_info("initializing symbol resolver\n");
      ksu_init_symbol_resolver();
@@ -206,6 +206,22 @@ index 5941f2dc..abbb7ecc 100644
 +    ret = ksu_kernel_syms_init();
 +    if (ret) {
 +        pr_err("kernel symbol registry init failed: %d\n", ret);
++        put_cred(ksu_cred);
++        ksu_cred = NULL;
++        return ret;
++    }
++
++    /*
++     * The module is compiled against a sched.h patched to the device's
++     * task_struct layout (patches/0003); verify the measured offsets
++     * against the live init_task before any hook or task walk runs, so
++     * a layout mismatch fails insmod cleanly instead of corrupting
++     * memory.
++     */
++    ksu_trace_step("layout-verify");
++    ret = ksu_verify_task_layout();
++    if (ret) {
++        pr_err("task_struct layout self-test failed; aborting load\n");
 +        put_cred(ksu_cred);
 +        ksu_cred = NULL;
 +        return ret;
@@ -232,7 +248,7 @@ index 5941f2dc..abbb7ecc 100644
      ret = ksu_selinux_inode_init();
      if (ret) {
          put_cred(ksu_cred);
-@@ -161,54 +298,101 @@ int __init kernelsu_init(void)
+@@ -161,54 +314,101 @@ int __init kernelsu_init(void)
          ksu_spoof_version(spoof_release, spoof_version);
      }
  
@@ -336,7 +352,7 @@ index 5941f2dc..abbb7ecc 100644
          }
  
      } else {
-@@ -225,16 +409,27 @@ int __init kernelsu_init(void)
+@@ -225,16 +425,27 @@ int __init kernelsu_init(void)
          ksu_file_wrapper_init();
      }
  
@@ -364,7 +380,7 @@ index 5941f2dc..abbb7ecc 100644
      // Phase 1: Stop all hooks first to prevent new callbacks
      ksu_syscall_hook_manager_exit();
  
-@@ -249,7 +444,9 @@ void __exit kernelsu_exit(void)
+@@ -249,7 +460,9 @@ void __exit kernelsu_exit(void)
      synchronize_rcu();
  
      // Phase 2: Now safe to release data structures
@@ -374,7 +390,7 @@ index 5941f2dc..abbb7ecc 100644
  
      ksu_throne_tracker_exit();
  
-@@ -278,9 +475,13 @@ module_exit(kernelsu_exit);
+@@ -278,9 +491,13 @@ module_exit(kernelsu_exit);
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("weishu");
  MODULE_DESCRIPTION("Android KernelSU");
@@ -2320,10 +2336,10 @@ index 795d94da..3f0bba07 100644
  
 diff --git a/kernel/infra/kernel_syms.c b/kernel/infra/kernel_syms.c
 new file mode 100644
-index 00000000..211ab2fe
+index 00000000..6b6563ea
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.c
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,447 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Central registry for target-kernel symbols that are not exported.
@@ -2346,6 +2362,7 @@ index 00000000..211ab2fe
 +#include <linux/errno.h>
 +#include <linux/bitops.h>
 +#include <linux/gfp.h>
++#include <linux/init_task.h>
 +#include <linux/kernel.h>
 +#include <linux/printk.h>
 +#include <linux/slab.h>
@@ -2433,6 +2450,15 @@ index 00000000..211ab2fe
 +const struct cred *(*ksu_get_task_cred)(struct task_struct *task);
 +void (*ksu_change_pid)(struct task_struct *task, enum pid_type type, struct pid *pid);
 +struct task_struct *(*ksu_find_task_by_vpid)(pid_t nr);
++
++/*
++ * Anchor objects of init_task (kallsyms-named static data symbols on
++ * the target), used by the task_struct layout self-test below.
++ */
++struct sighand_struct *ksu_init_sighand;
++struct signal_struct *ksu_init_signals;
++struct fs_struct *ksu_init_fs;
++struct files_struct *ksu_init_files;
 +struct rw_semaphore *ksu_uts_sem;
 +rwlock_t *ksu_tasklist_lock;
 +unsigned long ksu___start_rodata;
@@ -2624,6 +2650,10 @@ index 00000000..211ab2fe
 +    { "get_task_cred", &ksu_get_task_cred },
 +    { "change_pid", &ksu_change_pid },
 +    { "find_task_by_vpid", &ksu_find_task_by_vpid },
++    { "init_sighand", &ksu_init_sighand },
++    { "init_signals", &ksu_init_signals },
++    { "init_fs", &ksu_init_fs },
++    { "init_files", &ksu_init_files },
 +    { "uts_sem", &ksu_uts_sem },
 +    { "tasklist_lock", &ksu_tasklist_lock },
 +    { "__start_rodata", &ksu___start_rodata },
@@ -2686,12 +2716,83 @@ index 00000000..211ab2fe
 +            (unsigned long)ksu_policydb_read, (unsigned long)ksu_do_mount);
 +    return 0;
 +}
++
++/*
++ * task_struct layout self-test.
++ *
++ * The module is compiled against a sched.h patched to the device's
++ * measured layout (patches/0003): group_leader@0x680, thread_node@0x708,
++ * cred@0x818, fs@0x828, files@0x830, signal@0x840, sighand@0x848,
++ * seccomp@0x8b0 (stock: 0x670/0x6f0/0x7e0/0x800/0x808/0x818/0x820/0x888).
++ *
++ * Every check below only compares pointers or reads inside the
++ * init_task object until the layout is confirmed, so a wrong patch
++ * fails cleanly (-EINVAL) instead of faulting; the one dereference
++ * (init cred) runs last, behind a kernel-address guard.
++ */
++#define KSU_LINEAR_MAP_BASE 0xffffff8000000000UL /* arm64 linear-map base (PAGE_OFFSET) */
++
++int ksu_verify_task_layout(void)
++{
++    struct task_struct *t = &init_task;
++    const struct cred *cred;
++    int bad = 0;
++
++    /* Pre-divergence sanity: pid@0x630, real_parent@0x640. */
++    if (t->pid != 0 || t->real_parent != t) {
++        pr_err("layout: init pid/real_parent wrong (pid %d parent %px)\n", t->pid, t->real_parent);
++        bad = 1;
++    }
++    if (t->group_leader != t) {
++        pr_err("layout: group_leader %px != init_task (want 0x680)\n", t->group_leader);
++        bad = 1;
++    }
++    if (!ksu_init_signals || t->thread_node.next != &ksu_init_signals->thread_head ||
++        t->thread_node.prev != &ksu_init_signals->thread_head) {
++        pr_err("layout: thread_node not linked to init_signals.thread_head (want 0x708)\n");
++        bad = 1;
++    }
++    if (t->sighand != ksu_init_sighand) {
++        pr_err("layout: sighand %px != init_sighand %px (want 0x848)\n", t->sighand, ksu_init_sighand);
++        bad = 1;
++    }
++    if (t->fs != ksu_init_fs) {
++        pr_err("layout: fs %px != init_fs %px (want 0x828)\n", t->fs, ksu_init_fs);
++        bad = 1;
++    }
++    if (t->files != ksu_init_files) {
++        pr_err("layout: files %px != init_files %px (want 0x830)\n", t->files, ksu_init_files);
++        bad = 1;
++    }
++    if (t->signal != ksu_init_signals) {
++        pr_err("layout: signal %px != init_signals %px (want 0x840)\n", t->signal, ksu_init_signals);
++        bad = 1;
++    }
++    if (strncmp(t->comm, "swapper", 7)) {
++        pr_err("layout: comm %.16s not swapper\n", t->comm);
++        bad = 1;
++    }
++    if (t->seccomp.mode != SECCOMP_MODE_DISABLED || t->seccomp.filter) {
++        pr_err("layout: init seccomp active (want disabled @0x8b0)\n");
++        bad = 1;
++    }
++    if (bad)
++        return -EINVAL;
++
++    cred = t->cred;
++    if (!cred || (unsigned long)cred < KSU_LINEAR_MAP_BASE || cred->uid.val != 0 || cred->euid.val != 0 ||
++        cred->cap_effective.cap[0] != ~0U || cred->cap_effective.cap[1] != ~0U) {
++        pr_err("layout: init cred sanity failed (cred %px)\n", cred);
++        return -EINVAL;
++    }
++    return 0;
++}
 diff --git a/kernel/infra/kernel_syms.h b/kernel/infra/kernel_syms.h
 new file mode 100644
-index 00000000..a82145e6
+index 00000000..9eac315a
 --- /dev/null
 +++ b/kernel/infra/kernel_syms.h
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,166 @@
 +#ifndef __KSU_KERNEL_SYMS_H
 +#define __KSU_KERNEL_SYMS_H
 +
@@ -2816,6 +2917,19 @@ index 00000000..a82145e6
 +extern const struct cred *(*ksu_get_task_cred)(struct task_struct *task);
 +extern void (*ksu_change_pid)(struct task_struct *task, enum pid_type type, struct pid *pid);
 +extern struct task_struct *(*ksu_find_task_by_vpid)(pid_t nr);
++
++/*
++ * init_task anchor objects (kallsyms-named static data symbols), used
++ * by the task_struct layout self-test to validate the patched-header
++ * offsets (patches/0003) against the live kernel before any hook
++ * installs.
++ */
++extern struct sighand_struct *ksu_init_sighand;
++extern struct signal_struct *ksu_init_signals;
++extern struct fs_struct *ksu_init_fs;
++extern struct files_struct *ksu_init_files;
++
++int ksu_verify_task_layout(void);
 +
 +/* Data symbols (kallsyms-named, unexported). */
 +extern struct rw_semaphore *ksu_uts_sem;
@@ -4234,7 +4348,7 @@ index 06498aae..f6e0031a 100644
  
  void ksu_destroy_sepolicy(struct selinux_policy *orig);
 diff --git a/kernel/sulog/event.c b/kernel/sulog/event.c
-index 51d6fa84..cfd9f663 100644
+index 51d6fa84..30b67ed8 100644
 --- a/kernel/sulog/event.c
 +++ b/kernel/sulog/event.c
 @@ -2,7 +2,7 @@
@@ -4254,7 +4368,26 @@ index 51d6fa84..cfd9f663 100644
  #include "klog.h" // IWYU pragma: keep
  #include "sulog/event.h"
  
-@@ -126,7 +127,7 @@ static __u32 ksu_sulog_copy_filename(const char __user *filename_user, char *dst
+@@ -93,9 +94,15 @@ static void ksu_sulog_fill_task_info(struct ksu_sulog_event *event, __u16 event_
+     event->version = KSU_SULOG_EVENT_VERSION;
+     event->event_type = event_type;
+     event->retval = retval;
+-    event->pid = task_pid_nr(current);
+-    event->tgid = task_tgid_nr(current);
+-    event->ppid = task_ppid_nr(current);
++    /*
++     * task_pid_nr()/task_tgid_nr()/task_ppid_nr() read ->thread_pid,
++     * whose device offset is not reproduced by the patched sched.h
++     * (patches/0003); the task_struct pid fields sit before the
++     * divergence and hold the same init-namespace numbers.
++     */
++    event->pid = current->pid;
++    event->tgid = current->tgid;
++    event->ppid = current->real_parent->pid;
+     event->uid = current_uid().val;
+     event->euid = current_euid().val;
+     get_task_comm(event->comm, current);
+@@ -126,7 +133,7 @@ static __u32 ksu_sulog_copy_filename(const char __user *filename_user, char *dst
      if (!filename_user)
          return ksu_sulog_copy_empty_string(dst);
  
@@ -4263,7 +4396,7 @@ index 51d6fa84..cfd9f663 100644
      if (ret <= 0)
          return ksu_sulog_copy_empty_string(dst);
  
-@@ -165,8 +166,8 @@ static __u32 ksu_sulog_flatten_argv(const char __user *const __user *argv_user,
+@@ -165,8 +172,8 @@ static __u32 ksu_sulog_flatten_argv(const char __user *const __user *argv_user,
          if (IS_ERR(arg_user))
              return ksu_sulog_copy_empty_string(dst);
  
