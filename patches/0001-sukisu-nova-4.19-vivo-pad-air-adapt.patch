@@ -1398,7 +1398,7 @@ index 384cda3d..77de24f5 100644
  
      if (ns) {
 diff --git a/kernel/hook/arm64/patch_memory.c b/kernel/hook/arm64/patch_memory.c
-index fdbb5dea..9ef37170 100644
+index fdbb5dea..fb20c2eb 100644
 --- a/kernel/hook/arm64/patch_memory.c
 +++ b/kernel/hook/arm64/patch_memory.c
 @@ -8,73 +8,67 @@
@@ -1530,7 +1530,7 @@ index fdbb5dea..9ef37170 100644
  
  // This function appears in 5.14:
  // https://github.com/torvalds/linux/commit/fade9c2c6ee2baea7df8e6059b3f143c681e5ce4#diff-fc9ef24572e183c6c049b5ae8029762159787f8669d909452bdf40db748f94a7L52
-@@ -101,68 +95,188 @@ struct patch_text_info {
+@@ -101,68 +95,192 @@ struct patch_text_info {
      size_t len;
      atomic_t cpu_count;
      int flags;
@@ -1567,16 +1567,20 @@ index fdbb5dea..9ef37170 100644
 + * Invalidate the TLB entries covering [sec_va, sec_va + sec_size) on
 + * all CPUs - the same sequence the kernel's flush_tlb_kernel_range()
 + * uses for a range below MAX_TLB_RANGE (dsb ishst; one tlbi vaae1is
-+ * per 4K page with the __TLBI_VADDR(va, 0) encoding; dsb ish; isb).
-+ * Inlined here because asm/tlbflush.h only compiles when
-+ * asm/alternative.h and asm/cpufeature.h are pulled in first.
++ * per 4K page; dsb ish; isb). Inlined here because asm/tlbflush.h
++ * only compiles when asm/alternative.h and asm/cpufeature.h are
++ * pulled in first. The operand encoding mirrors __TLBI_VADDR(va, 0):
++ * the page number (addr >> 12) in bits [43:0] (0xFFFFFFFFFF =
++ * GENMASK_ULL(43, 0)), stepped by one per page - run 19 fed the
++ * field shifted left by 2 and invalidated the wrong pages entirely,
++ * leaving the stale read-only translation in place.
 + */
 +static void ksu_flush_section_tlb(unsigned long sec_va, unsigned long sec_size)
 +{
 +    unsigned long addr, start, end;
 +
-+    start = (sec_va >> 12) << 2;
-+    end = ((sec_va + sec_size) >> 12) << 2;
++    start = (sec_va >> 12) & 0xFFFFFFFFFFUL;
++    end = ((sec_va + sec_size) >> 12) & 0xFFFFFFFFFFUL;
 +
 +    dsb(ishst);
 +    for (addr = start; addr < end; addr++)
@@ -1757,7 +1761,7 @@ index fdbb5dea..9ef37170 100644
          /* Notify other processors with an additional increment. */
          atomic_inc(&pp->cpu_count);
      } else {
-@@ -187,7 +301,8 @@ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
+@@ -187,7 +305,8 @@ int ksu_patch_text(void *dst, void *src, size_t len, int flags)
  
      ret = stop_machine(ksu_patch_text_cb, &info, cpu_online_mask);
      if (ret)
